@@ -1,0 +1,23 @@
+#version 460
+// Super resolution's way back: the picture made larger than the screen -> the screen's size. Lanczos-2 over the larger picture's
+// pixels, one direction at a time, held inside what it read so that edges do not ring.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform sampler2D src;
+layout(binding = 1, rgba16f) uniform writeonly image2D dst;
+layout(push_constant) uniform P { int vertical; } p;
+float lz(float x) { x = abs(x); if (x < 1e-4) return 1.0; if (x >= 2.0) return 0.0; float a = 3.14159265 * x; return 2.0 * sin(a) * sin(a * 0.5) / (a * a); }
+void main() {
+    ivec2 i = ivec2(gl_GlobalInvocationID.xy), n = imageSize(dst), s = textureSize(src, 0);
+    if (any(greaterThanEqual(i, n))) return;
+    int along = p.vertical != 0 ? i.y : i.x, sn = p.vertical != 0 ? s.y : s.x, dn = p.vertical != 0 ? n.y : n.x;
+    float r = float(sn) / float(dn), c = (float(along) + 0.5) * r - 0.5;
+    vec3 sum = vec3(0), lo = vec3(1), hi = vec3(0); float w = 0;
+    for (int k = int(ceil(c - 2.0 * r)); k <= int(floor(c + 2.0 * r)); ++k) {
+        int q = clamp(k, 0, sn - 1);
+        vec3 t = texelFetch(src, p.vertical != 0 ? ivec2(i.x, q) : ivec2(q, i.y), 0).rgb;
+        float g = lz((float(k) - c) / r);
+        sum += t * g; w += g;
+        if (abs(float(k) - c) <= r) { lo = min(lo, t); hi = max(hi, t); }
+    }
+    imageStore(dst, i, vec4(clamp(sum / w, lo, hi), 1));
+}

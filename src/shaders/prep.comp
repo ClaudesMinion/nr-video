@@ -1,0 +1,40 @@
+#version 460
+// The captured picture -> the video's own size. The player has already stretched the video; reading the stretched picture
+// at the places of the source's pixels, with a cubic that passes through its samples, gets close to the source again.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform sampler2D src;
+layout(binding = 1, rgba16f) uniform writeonly image2D dst;
+layout(binding = 2, r16f) uniform writeonly image2D luma;
+layout(push_constant) uniform P { vec2 origin, extent; ivec2 size; int area; } p;   // origin, extent: pixels of src
+
+vec3 cubic(vec2 pos) {
+    vec2 ts = vec2(textureSize(src, 0));
+    vec2 c = floor(pos - 0.5) + 0.5, f = pos - c;
+    vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f)), w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+    vec2 w2 = f * (0.5 + f * (2.0 - 1.5 * f)), w3 = f * f * (-0.5 + 0.5 * f);
+    vec3 s = vec3(0);
+    vec2 w[4] = vec2[4](w0, w1, w2, w3);
+    vec3 lo = vec3(1), hi = vec3(0);
+    for (int y = 0; y < 4; ++y) for (int x = 0; x < 4; ++x) {
+        vec3 t = textureLod(src, (c + vec2(x - 1, y - 1)) / ts, 0).rgb;
+        s += t * w[x].x * w[y].y;
+        if ((x == 1 || x == 2) && (y == 1 || y == 2)) { lo = min(lo, t); hi = max(hi, t); }
+    }
+    return clamp(s, lo - 0.05, hi + 0.05);
+}
+
+void main() {
+    ivec2 i = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(i, p.size))) return;
+    vec2 ratio = p.extent / vec2(p.size), pos = p.origin + (vec2(i) + 0.5) * ratio;
+    vec3 c;
+    if (p.area != 0) {   // much smaller than the capture: average, or thin lines alias
+        c = vec3(0);
+        for (int y = 0; y < 4; ++y) for (int x = 0; x < 4; ++x)
+            c += textureLod(src, (pos + (vec2(x, y) - 1.5) * 0.25 * ratio) / vec2(textureSize(src, 0)), 0).rgb;
+        c /= 16.0;
+    } else c = cubic(pos);
+    c = clamp(c, 0.0, 1.0);
+    imageStore(dst, i, vec4(c, 1));
+    imageStore(luma, i, vec4(dot(c, vec3(0.2126, 0.7152, 0.0722))));
+}

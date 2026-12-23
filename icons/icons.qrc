@@ -1,0 +1,1 @@
+<RCC><qresource prefix="/"><file alias="on.svg">nr-video.svg</file><file alias="off.svg">nr-video-off.svg</file><file alias="windows.js">../src/gui/windows.js</file></qresource></RCC>

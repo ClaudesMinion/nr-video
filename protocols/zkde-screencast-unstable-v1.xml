@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- KWin's window streaming protocol: the part this program uses, version 1. -->
+<protocol name="zkde_screencast_unstable_v1">
+  <interface name="zkde_screencast_unstable_v1" version="1">
+    <enum name="pointer">
+      <entry name="hidden" value="1"/>
+      <entry name="embedded" value="2"/>
+      <entry name="metadata" value="4"/>
+    </enum>
+    <request name="stream_output">
+      <arg name="stream" type="new_id" interface="zkde_screencast_stream_unstable_v1"/>
+      <arg name="output" type="object" interface="wl_output"/>
+      <arg name="pointer" type="uint"/>
+    </request>
+    <request name="stream_window">
+      <arg name="stream" type="new_id" interface="zkde_screencast_stream_unstable_v1"/>
+      <arg name="window_uuid" type="string"/>
+      <arg name="pointer" type="uint"/>
+    </request>
+    <request name="destroy" type="destructor"/>
+  </interface>
+  <interface name="zkde_screencast_stream_unstable_v1" version="1">
+    <request name="close" type="destructor"/>
+    <event name="closed"/>
+    <event name="created"><arg name="node" type="uint"/></event>
+    <event name="failed"><arg name="error" type="string"/></event>
+  </interface>
+</protocol>

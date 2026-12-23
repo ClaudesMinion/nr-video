@@ -1,0 +1,67 @@
+#version 460
+// Block motion on brightness, coarse to fine: for each 8x8 block, where it was in the picture before.
+layout(local_size_x = 4, local_size_y = 4) in;
+layout(binding = 0) uniform sampler2D cur;
+layout(binding = 1) uniform sampler2D prev;
+layout(binding = 2) uniform sampler2D coarse;
+layout(binding = 3, rgba16f) uniform writeonly image2D dst;   // xy: pixels to the old place, z: mean difference left
+layout(binding = 4, std430) buffer S { uint blocks, bad, moved, pad; } stats;
+layout(push_constant) uniform P { int first, last; } p;
+
+ivec2 base;
+vec2 inv;
+float here[32];
+ivec2 at(int k) { int y = k / 4; return ivec2((k & 3) * 2 + (y & 1), y); }   // 32 of 64 pixels, checkered
+
+float cost(vec2 mv) {
+    float s = 0;
+    for (int k = 0; k < 32; ++k)
+        s += abs(here[k] - textureLod(prev, (vec2(base + at(k)) + 0.5 + mv) * inv, 0).r);
+    return s / 32.0;
+}
+
+void main() {
+    ivec2 b = ivec2(gl_GlobalInvocationID.xy), n = imageSize(dst);
+    if (any(greaterThanEqual(b, n))) return;
+    base = b * 8;
+    ivec2 size = textureSize(cur, 0);
+    inv = 1.0 / vec2(size);
+    float mean = 0, dev = 0;
+    for (int k = 0; k < 32; ++k) { here[k] = texelFetch(cur, min(base + at(k), size - 1), 0).r; mean += here[k]; }
+    mean /= 32.0;
+    for (int k = 0; k < 32; ++k) dev += abs(here[k] - mean);
+    dev /= 32.0;
+
+    vec2 best = vec2(0);
+    float still = cost(vec2(0)), c = still - 0.0015;   // still unless something is clearly better
+    vec2 guide = vec2(0);
+    if (p.first == 0) {
+        ivec2 cn = textureSize(coarse, 0);
+        for (int y = -1; y <= 1; ++y) for (int x = -1; x <= 1; ++x) {
+            vec2 m = texelFetch(coarse, clamp(b / 2 + ivec2(x, y), ivec2(0), cn - 1), 0).xy * 2.0;
+            if (x == 0 && y == 0) guide = m;
+            float t = cost(m) + ((x | y) == 0 ? 0.0 : 0.0005);
+            if (t < c) { c = t; best = m; }
+        }
+        for (float step = 1.0; step >= (p.last != 0 ? 0.125 : 0.5); step *= 0.5) {
+            vec2 centre = best;
+            for (int y = -1; y <= 1; ++y) for (int x = -1; x <= 1; ++x) if ((x | y) != 0) {
+                vec2 m = centre + vec2(x, y) * step;
+                float t = cost(m) + 0.0002;
+                if (t < c) { c = t; best = m; }
+            }
+        }
+    } else {
+        for (int y = -4; y <= 4; ++y) for (int x = -4; x <= 4; ++x) {
+            vec2 m = vec2(x, y);
+            float t = cost(m) + 0.0003 * length(m);
+            if (t < c) { c = t; best = m; }
+        }
+    }
+    imageStore(dst, b, vec4(best, c, 0));
+    if (p.last != 0) {
+        atomicAdd(stats.blocks, 1);
+        if (c > 0.03 && c > 0.6 * dev) atomicAdd(stats.bad, 1);
+        if (still > 0.0012) atomicAdd(stats.moved, 1);
+    }
+}

@@ -1,0 +1,15 @@
+#version 460
+// Which 4x4 pixel cells of the window differ from the frame before.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform sampler2D src;
+layout(binding = 1, r16f) uniform image2D last;
+layout(binding = 2, std430) writeonly buffer S { uint changed[]; } s;
+void main() {
+    ivec2 i = ivec2(gl_GlobalInvocationID.xy), n = imageSize(last);
+    if (any(greaterThanEqual(i, n))) return;
+    vec2 inv = 1.0 / vec2(textureSize(src, 0));
+    vec3 a = textureLod(src, (vec2(i) * 4.0 + 1.0) * inv, 0).rgb + textureLod(src, (vec2(i) * 4.0 + 3.0) * inv, 0).rgb;
+    float y = dot(a, vec3(0.33, 0.45, 0.22));
+    s.changed[i.y * n.x + i.x] = abs(y - imageLoad(last, i).r) > 0.006 ? 1 : 0;
+    imageStore(last, i, vec4(y));
+}

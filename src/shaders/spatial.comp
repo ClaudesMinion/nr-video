@@ -1,0 +1,20 @@
+#version 460
+// Enlargement from this one picture alone: Lanczos, held inside its neighbours so edges do not ring.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform sampler2D src;
+layout(binding = 1, rgba16f) uniform writeonly image2D dst;
+float lz(float x) { x = abs(x); if (x < 1e-4) return 1.0; if (x >= 3.0) return 0.0; float a = 3.14159265 * x; return 3.0 * sin(a) * sin(a / 3.0) / (a * a); }
+void main() {
+    ivec2 i = ivec2(gl_GlobalInvocationID.xy), n = imageSize(dst), s = textureSize(src, 0);
+    if (any(greaterThanEqual(i, n))) return;
+    vec2 pos = (vec2(i) + 0.5) * vec2(s) / vec2(n) - 0.5, f = fract(pos);
+    ivec2 b = ivec2(floor(pos));
+    vec3 sum = vec3(0), lo = vec3(1), hi = vec3(0); float w = 0;
+    for (int y = -2; y <= 3; ++y) for (int x = -2; x <= 3; ++x) {
+        vec3 t = texelFetch(src, clamp(b + ivec2(x, y), ivec2(0), s - 1), 0).rgb;
+        float k = lz(float(x) - f.x) * lz(float(y) - f.y);
+        sum += t * k; w += k;
+        if (x >= 0 && x <= 1 && y >= 0 && y <= 1) { lo = min(lo, t); hi = max(hi, t); }
+    }
+    imageStore(dst, i, vec4(clamp(sum / w, lo - 0.02, hi + 0.02), 1));
+}

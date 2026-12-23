@@ -1,0 +1,17 @@
+#version 460
+#extension GL_EXT_shader_image_load_formatted : require
+// The sheet over the screen: the enhanced video where the video is, clear everywhere else and where something lies on top of it.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform sampler2D video;
+layout(binding = 1) uniform writeonly image2D screen;
+layout(binding = 2, std430) readonly buffer C { ivec4 cut[]; } c;   // x0 y0 x1 y1
+layout(push_constant) uniform P { ivec2 origin, size; ivec4 clip; int cuts; } p;
+void main() {
+    ivec2 i = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(i, imageSize(screen)))) return;
+    ivec2 v = i - p.origin;
+    bool on = all(greaterThanEqual(v, ivec2(0))) && all(lessThan(v, p.size)) && all(greaterThanEqual(i, p.clip.xy)) && all(lessThan(i, p.clip.zw));
+    for (int k = 0; on && k < p.cuts; ++k)
+        if (all(greaterThanEqual(i, c.cut[k].xy)) && all(lessThan(i, c.cut[k].zw))) on = false;
+    imageStore(screen, i, on ? vec4(texelFetch(video, v, 0).rgb, 1) : vec4(0));
+}

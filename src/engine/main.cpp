@@ -1,0 +1,322 @@
+#include <filesystem>
+// nr-video-engine: captures one full-screen window, enhances it, shows it on top. Driven by lines on standard input:
+//   set <name> <value>      upscaler fsr4|spatial|off, super 1..2 or auto, video <rows> (0: as shown), sharpness, nr 0|1, quality 1..5,
+//                           strength, steady 0|1, compare 0..1
+//   show <window uuid> <output name>     hide     quit     shot <file.ppm>
+//   place <x> <y> <w> <h>                where the window is on its output, desktop units
+//   cuts <x> <y> <w> <h> ...             what lies on top of it, the same units; none: nothing
+//   area full | auto | view <pw> <ph> <x> <y> <w> <h>
+//                                        the video in the window: all of it, found by its changes, or known, inside a page of pw x ph real
+//                                        pixels that sits at the bottom of the window
+//        inner <x> <y> <w> <h>         known, in desktop units from the window's corner
+//   video <w> <h>                        the video's own size when it is known; 0 0: not
+//   sound <pid>                          hold the sound of this program back by the picture's delay; 0: none
+//   pause 0|1                            clear the overlay, while the window is being moved
+// and answers with lines: ready, state idle|starting|on, stats ..., problem ..., error ...
+#include "audio.hpp"
+#include "capture.hpp"
+#include "finder.hpp"
+#include "overlay.hpp"
+#include "pipeline.hpp"
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <csignal>
+#include <cstdlib>
+#include <iostream>
+#include <poll.h>
+#include <sstream>
+#include <unistd.h>
+
+using namespace nrv;
+using Clock = std::chrono::steady_clock;
+
+static void say(const std::string& s) { std::cout << s << '\n' << std::flush; }
+
+struct Engine {
+    Gpu gpu;
+    Wayland wl;
+    std::unique_ptr<Capture> capture;
+    std::unique_ptr<Overlay> overlay;
+    std::unique_ptr<Pipeline> pipe;
+    std::unique_ptr<Finder> finder;
+    WindowStream stream;
+    std::unique_ptr<AudioHold> sound;
+    double delay = -1, held = 0;   // ms: the picture's delay, smoothed, and what the sound was last told
+    int heard = 0;
+    Settings set;
+    int video_rows = 1080;
+    bool auto_super = true;
+    float super_wanted = 1.5f;
+    int own_w = 0, own_h = 0;
+    enum { Full, Auto, Known, Inner } area = Full;
+    Rect known;
+    float page_w = 0, page_h = 0;
+    double px = 0, py = 0, pw = 0, ph = 0;
+    std::vector<double> cuts;
+    bool enlarged = false, paused = false, blank = true;
+    uint32_t part_w = 0, part_h = 0;
+    std::string output, problem, shot;
+    bool on = false, dirty = true;
+    Clock::time_point last_frame{}, last_stats{};
+    float interval = 1000.f / 30, cost = 0, worst = 0;
+    int warm = 0;            // frames since something was rebuilt: the time it took says nothing about the frames after it
+    Clock::time_point settled{};   // when the video's new size counts as final
+    bool waiting = false;
+    int shown = 0, seen = 0, late = 0, steady = 0;
+
+    void begin() {
+        wl.connect();
+        gpu.create(true);
+        capture = std::make_unique<Capture>(gpu);
+        overlay = std::make_unique<Overlay>(gpu, wl);
+        const std::string home = std::getenv("HOME");
+        pipe = std::make_unique<Pipeline>(gpu, home + "/.local/share/amdnr/weights/310.9.16", home + "/.local/share/amdnr/root", Fsr4::find());
+        finder = std::make_unique<Finder>(gpu);
+        capture->on_error = [this](const std::string& e) { say("error " + e); hide(); };
+        stream.created = [this](uint32_t node) { capture->start(node); };
+        stream.ended = [this](std::string e) { if (!e.empty()) say("error KWin: " + e); hide(); };
+        say("ready");
+    }
+    void hide() {
+        capture->stop();
+        stream.close();
+        overlay->hide();
+        on = false; blank = true; delay = -1; hold(0);
+        say("state idle");
+    }
+    void hold(double ms) { if (ms != held) { held = ms; if (sound) sound->aim(ms / 1000); } }
+    // One frame's delay: from when the player's own picture would have been on the screen to when ours was.
+    void measured(double ms) {
+        if (blank || ms < 0 || ms > 300) return;
+        if (warm < 15) return;                                       // the first frames build things and say nothing
+        if (delay < 0) heard = 0;
+        ++heard;
+        delay = delay < 0 ? ms : delay + (ms - delay) * std::max(0.05, 1.0 / heard);   // plain mean first, then a slow follow
+        if (heard > 20 && std::abs(delay - held) > 2) hold(delay);   // less is not worth moving the sound for
+    }
+    void show(const std::string& uuid, const std::string& out) {
+        if (stream.handle) hide();
+        output = out;
+        pipe->restart(); finder->reset();
+        last_frame = {}; shown = seen = late = steady = 0; worst = 0; interval = 1000.f / 30;
+        if (auto_super) set.super = super_wanted;
+        set.nr_spread = 1; warm = 0; waiting = false; part_w = part_h = 0;
+        dirty = true;
+        stream.open(wl, uuid);
+        say("state starting");
+    }
+    // Automatic super resolution: as large as the video's own frame rate leaves time for.
+    void pace() {
+        if (!auto_super || ++steady < 45) return;
+        steady = 0;
+        const float room = interval * 0.85f;
+        static const float steps[] = {1.0f, 1.25f, 1.5f};
+        if (cost <= room) return;
+        if (set.nr && set.nr_spread == 1) { set.nr_spread = 2; dirty = true; }   // hardly visible, and saves the most
+        else if (set.super > 1.01f) {
+            for (int k = 2; k >= 0; --k) if (steps[k] < set.super - 0.01f) { set.super = steps[k]; dirty = true; break; }
+        }
+    }
+    // again: look at the picture that was kept, once the size has settled
+    void frame(bool again = false) {
+        uint32_t w = 0, h = 0;
+        Image* in = again ? capture->held() : capture->take(w, h);
+        if (!in) return;
+        w = in->w; h = in->h;
+        const auto t0 = Clock::now();
+        if (again) {}
+        else if (last_frame != Clock::time_point{}) {
+            const float ms = std::chrono::duration<float, std::milli>(t0 - last_frame).count();
+            if (ms < 100) interval += (ms - interval) * 0.05f;
+            else if (ms > 1000) pipe->restart();
+        }
+        if (!again) { last_frame = t0; ++seen; }
+        if (!overlay->exists()) { overlay->show(wl.output(output)); wl_display_roundtrip(wl.display); wl_display_roundtrip(wl.display); }
+        if (!overlay->ready()) { capture->release(); return; }
+        // The video's rectangle in the window, whole pixels.
+        Rect r{0, 0, float(w), float(h)};
+        if (area == Auto) { finder->look(*in); r = finder->area(); }
+        else if (area == Known) {
+            const float ax = known.x + std::round((float(w) - page_w) / 2), ay = known.y + float(h) - page_h;
+            const float x0 = std::max(0.0f, ax), y0 = std::max(std::max(0.0f, float(h) - page_h), ay);
+            r = {x0, y0, std::min(float(w), ax + known.w) - x0, std::min(float(h), ay + known.h) - y0};
+        }
+        else if (area == Inner && pw > 0) {
+            const float k = float(w) / float(pw);
+            r = {std::round(known.x * k), std::round(known.y * k), 0, 0};
+            r.w = std::min(float(w), std::round((known.x + known.w) * k)) - r.x; r.h = std::min(float(h), std::round((known.y + known.h) * k)) - r.y;
+        }
+        if (paused || r.w < 160 || r.h < 90) { capture->release(); clear(); return; }
+        const uint32_t ow = uint32_t(r.w), oh = uint32_t(r.h);
+        if (ow != part_w || oh != part_h) {   // a new size takes most of a second to get ready for: the player's own picture until then
+            const bool first = part_w == 0;
+            part_w = ow; part_h = oh; dirty = true; pipe->restart(); clear();
+            if (auto_super) { set.super = super_wanted; set.nr_spread = 1; steady = 0; }
+            waiting = true; settled = t0 + std::chrono::milliseconds(first ? 0 : 250);
+        }
+        if (waiting && t0 < settled) return;   // the picture is kept for when it is time
+        waiting = false;
+        if (dirty) {
+            Settings s = set;
+            // How far the player stretched the video: from its own size if known, else as if 16:9 with the chosen number of rows.
+            const double vh = own_h > 0 ? own_h : video_rows, vw = own_w > 0 ? own_w : video_rows * 16.0 / 9.0;
+            // Partly scrolled out of sight, the rectangle is smaller than the player's: the known one counts.
+            const double fw = area == Known ? known.w : ow, fh = area == Known ? known.h : oh;
+            const double stretch = vh > 0 ? std::min(fw / vw, fh / vh) : 0;
+            s.source_height = stretch > 1.02 ? uint32_t(std::lround(oh / stretch)) : 0;
+            enlarged = s.source_height != 0;
+            // Not enlarged by the player: super resolution all the same. That alone softens (82 % of the detail left), so FSR 4 sharpens
+            // too (0.8: 98 -> 117 %, compressed video 82 -> about 100 %). With nothing beyond the screen's size FSR 4 has no work here.
+            if (!enlarged && s.upscaler == Upscaler::Fsr4) {
+                if (s.super > 1.01f) s.sharpness = std::max(s.sharpness, 0.8f);
+                else s.upscaler = Upscaler::Off;
+            }
+            pipe->set(s);
+            dirty = false; warm = 0;
+        }
+        Image& out = pipe->run(*in, r, ow, oh, interval);
+        capture->release();
+        const double k = overlay->scale();
+        const int wx = int(std::lround(px * k)), wy = int(std::lround(py * k));
+        std::vector<Overlay::Box> holes;
+        for (size_t i = 0; i + 3 < cuts.size(); i += 4)
+            holes.push_back({int(std::floor(cuts[i] * k)), int(std::floor(cuts[i + 1] * k)), int(std::ceil((cuts[i] + cuts[i + 2]) * k)), int(std::ceil((cuts[i + 1] + cuts[i + 3]) * k))});
+        if (const int64_t meant = capture->meant(); meant > 0 && !again) overlay->on_screen = [this, meant](int64_t seen) { measured(double(seen - meant) * 1e-6); };
+        if (overlay->present(&out, wx + int(r.x), wy + int(r.y), {wx, wy, wx + int(w), wy + int(h)}, holes)) ++shown;
+        blank = false;
+        if (!shot.empty()) { save(out); shot.clear(); }
+        const float ms = std::chrono::duration<float, std::milli>(Clock::now() - t0).count();
+        if (++warm > 3) { cost += (ms - cost) * 0.1f; worst = std::max(worst, ms); late += ms > interval; } else cost = ms;
+        if (!on) { on = true; say("state on"); }
+        if (pipe->problem() != problem) { problem = pipe->problem(); say("problem " + problem); }
+        pace();
+        if (warm > 3 && t0 - last_stats > std::chrono::seconds(1)) {
+            last_stats = t0;
+            const auto& t = pipe->timing();
+            uint32_t sw, sh, bw, bh;
+            pipe->source_size(sw, sh); pipe->super_size(bw, bh);
+            std::ostringstream o;
+            o.precision(1); o << std::fixed;
+            o << "stats fps=" << 1000.f / interval << " total=" << cost << " worst=" << worst << " prepare=" << t.prepare << " upscale=" << t.upscale << " nr=" << t.nr
+              << " source=" << sw << "x" << sh << " super=" << bw << "x" << bh << " video=" << ow << "x" << oh << "+" << int(r.x) << "+" << int(r.y) << " captured=" << w << "x" << h
+              << " spread=" << set.nr_spread << " enlarged=" << enlarged << " seen=" << seen << " shown=" << shown << " late=" << late << " delay=" << delay << " sound=" << (sound ? sound->now() * 1000 : 0) << " held=" << (sound ? sound->streams() : 0);
+            say(o.str());
+            worst = 0;
+        }
+    }
+    void clear() {
+        if (!blank && overlay->ready()) overlay->present(nullptr, 0, 0, {0, 0, 0, 0}, {});
+        blank = true;
+    }
+    void save(Image& i) {
+        Buffer b = gpu.buffer(VkDeviceSize(i.w) * i.h * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+        VkCommandPoolCreateInfo pc{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr, 0, gpu.family};
+        VkCommandPool pool; NRV_CHECK(vkCreateCommandPool(gpu.device, &pc, nullptr, &pool));
+        VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
+        VkCommandBuffer cmd; NRV_CHECK(vkAllocateCommandBuffers(gpu.device, &ai, &cmd));
+        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        vkBeginCommandBuffer(cmd, &bi);
+        VkBufferImageCopy c{}; c.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}; c.imageExtent = {i.w, i.h, 1};
+        vkCmdCopyImageToBuffer(cmd, i.handle, i.layout, b.handle, 1, &c);
+        barrier(cmd);
+        vkEndCommandBuffer(cmd);
+        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO}; si.commandBufferCount = 1; si.pCommandBuffers = &cmd;
+        vkQueueSubmit(gpu.queue, 1, &si, nullptr); vkQueueWaitIdle(gpu.queue);
+        if (FILE* f = fopen(shot.c_str(), "wb")) {
+            fprintf(f, "P6\n%u %u\n255\n", i.w, i.h);
+            const auto* p = static_cast<const uint32_t*>(b.mapped);
+            for (size_t k = 0; k < size_t(i.w) * i.h; ++k) for (int s = 0; s < 3; ++s) fputc(int((p[k] >> (10 * s) & 1023) >> 2), f);
+            fclose(f);
+            say("saved " + shot);
+        }
+        vkDestroyCommandPool(gpu.device, pool, nullptr);
+        gpu.free(b);
+    }
+    bool command(const std::string& line) {
+        std::istringstream in(line);
+        std::string c, a, b;
+        in >> c >> a; std::getline(in >> std::ws, b);
+        const auto num = [&](float lo, float hi) { return std::clamp(float(std::atof(b.c_str())), lo, hi); };
+        if (c == "quit") return false;
+        if (c == "show") show(a, b);
+        else if (c == "hide") { if (stream.handle) hide(); }
+        else if (c == "shot") shot = a;
+        else if (c == "place") { std::istringstream n(line.substr(6)); n >> px >> py >> pw >> ph; }
+        else if (c == "cuts") { cuts.clear(); std::istringstream n(line.substr(4)); for (double v; n >> v;) cuts.push_back(v); }
+        else if (c == "video") { const int nw = std::atoi(a.c_str()), nh = std::atoi(b.c_str()); if (nw != own_w || nh != own_h) { own_w = nw; own_h = nh; dirty = true; } }
+        else if (c == "sound") {
+            const int pid = std::atoi(a.c_str());
+            if (pid && !sound) { sound = std::make_unique<AudioHold>(); sound->aim(held / 1000); }
+            if (sound) sound->follow(pid);
+        }
+        else if (c == "pause") { paused = a == "1"; if (paused) clear(); }
+        else if (c == "area") {
+            const auto was = area;
+            area = a == "full" ? Full : a == "auto" ? Auto : a == "inner" ? Inner : Known;
+            if (area == Inner) { std::istringstream n(line.substr(11)); n >> known.x >> known.y >> known.w >> known.h; }
+            if (area == Known) { std::istringstream n(line.substr(10)); n >> page_w >> page_h >> known.x >> known.y >> known.w >> known.h; }
+            if (area == Auto && was != Auto) finder->reset();
+        }
+        else if (c == "set") {
+            dirty = true;
+            if (a == "upscaler") set.upscaler = b == "fsr4" ? Upscaler::Fsr4 : b == "spatial" ? Upscaler::Spatial : Upscaler::Off;
+            else if (a == "super") { auto_super = b == "auto"; super_wanted = auto_super ? 1.5f : num(1, 2); set.super = super_wanted; set.nr_spread = 1; steady = 0; }
+            else if (a == "video") video_rows = std::max(0, std::atoi(b.c_str()));
+            else if (a == "sharpness") set.sharpness = num(0, 1);
+            else if (a == "nr") set.nr = b == "1", steady = 0;
+            else if (a == "quality") set.nr_quality = AmdnrPreset(std::clamp(std::atoi(b.c_str()), 1, 5)), steady = 0;
+            else if (a == "strength") set.nr_strength = num(0, 1);
+            else if (a == "steady") set.nr_steady = b == "1";
+            else if (a == "compare") set.compare = num(0, 1);
+        }
+        return true;
+    }
+    void loop() {
+        std::string pending;
+        for (;;) {
+            while (wl_display_prepare_read(wl.display)) wl_display_dispatch_pending(wl.display);
+            wl_display_flush(wl.display);
+            pollfd p[3] = {{wl_display_get_fd(wl.display), POLLIN, 0}, {capture->fd(), POLLIN, 0}, {0, POLLIN, 0}};
+            int wait = -1;
+            if (waiting) wait = std::max(0, int(std::chrono::duration_cast<std::chrono::milliseconds>(settled - Clock::now()).count()) + 1);
+            const int events = ::poll(p, 3, wait);
+            if (events < 0) { wl_display_cancel_read(wl.display); if (errno == EINTR) continue; return; }
+            if (p[0].revents & POLLIN) wl_display_read_events(wl.display); else wl_display_cancel_read(wl.display);
+            if (p[0].revents & (POLLHUP | POLLERR)) return;
+            if (wl_display_dispatch_pending(wl.display) < 0) return;
+            if (p[1].revents) capture->dispatch();
+            if (p[2].revents) {
+                char buf[1024];
+                const ssize_t n = read(0, buf, sizeof buf);
+                if (n <= 0) return;   // the program that started this is gone
+                pending.append(buf, size_t(n));
+                for (size_t e; (e = pending.find('\n')) != std::string::npos; pending.erase(0, e + 1)) if (!command(pending.substr(0, e))) return;
+            }
+            if (overlay->closed) { overlay->closed = false; hide(); }
+            if (capture->running()) { frame(); if (waiting && Clock::now() >= settled) frame(true); }
+        }
+    }
+};
+
+int main() {
+    {   // the FSR library writes its log into the current folder: give it one of ours
+        const char *c = std::getenv("XDG_CACHE_HOME"), *h = std::getenv("HOME");
+        const std::filesystem::path dir = (c && *c ? std::filesystem::path(c) : std::filesystem::path(h ? h : "/tmp") / ".cache") / "nr-video";
+        std::error_code e;
+        std::filesystem::create_directories(dir, e);
+        std::filesystem::current_path(dir, e);
+    }
+    std::signal(SIGPIPE, SIG_IGN);
+    int result = 0;
+    {
+        Engine e;
+        try { e.begin(); e.loop(); }
+        catch (const std::exception& x) { say(std::string("error ") + x.what()); result = 1; }
+        // in this order: each needs the ones after it
+        if (e.gpu.device) vkQueueWaitIdle(e.gpu.queue);
+        e.sound.reset(); e.capture.reset(); e.stream.close(); e.overlay.reset(); e.finder.reset(); e.pipe.reset();
+        e.gpu.destroy();
+    }
+    return result;
+}
