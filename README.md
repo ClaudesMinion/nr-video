@@ -15,7 +15,7 @@ in a window, in the middle of a web page, or full screen. Games are never touche
 A video that is already as large as its place on the screen goes through the same steps, with FSR's sharpening added: without it, this would soften the picture.
 
 **Sound.** The picture comes out a little later than the player meant it to. That delay is measured on every frame, and the player's sound is held
-back by the same amount. It moves there over four seconds, so the change is not heard. Nothing to set; "Keep the sound in step" turns it off.
+back by the same amount. It moves there over four seconds, so the change is not heard. Nothing to set; "Sound in step" turns it off.
 
 ## Install
 
@@ -27,12 +27,12 @@ It needs Plasma 6, Qt 6, PipeWire, Vulkan 1.3 with `VK_EXT_descriptor_buffer`, a
 
 For browsers, also load the helper: `chrome://extensions` → Developer mode → Load unpacked → `~/.local/lib/nr-video/extension`.
 It tells the app where the video is in the page and how large it really is. It sends nothing over the network. Without it the video is found by its
-movement, and its real size is taken from the setting "Video size if unknown".
+movement, and its real size is taken from the setting "Assumed size".
 
 ## Use
 
 Start **NR Video** from the menu. The icon in the task bar is there while the app is loaded:
-left click opens the window, middle click switches on and off, right click has Enhance, Settings and Quit.
+left click opens the window, middle click switches on and off, right click has Enhance videos, Settings and Quit.
 `nr-video --toggle` can be put on a keyboard shortcut.
 
 ## Measured (Radeon 8060S)
@@ -65,7 +65,7 @@ it does not bring back the original.
 
 ## Tests
 
-`ctest --test-dir build` checks the sound delay. `build/nrv-bench` measures picture and time on a file. `build/hold_try <pid> <ms> <seconds>` holds one program's sound.
+`ctest --test-dir build` checks the sound delay and every control of the window. `build/nrv-bench` measures picture and time on a file. `build/hold_try <pid> <ms> <seconds>` holds one program's sound.
 
 ## Built on
 

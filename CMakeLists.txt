@@ -71,3 +71,12 @@ add_executable(hold_try tests/hold_try.cpp src/engine/audio.cpp)
 target_include_directories(hold_try PRIVATE src/engine)
 target_link_libraries(hold_try PRIVATE PkgConfig::PW)
 add_test(NAME delay COMMAND delay_test)
+
+# operates every control of the settings window
+add_executable(gui_test tests/gui_test.cpp src/gui/controller.cpp src/gui/controller.hpp icons/icons.qrc)
+set_target_properties(gui_test PROPERTIES AUTOMOC ON AUTORCC ON)
+target_compile_definitions(gui_test PRIVATE QT_NO_KEYWORDS)
+target_include_directories(gui_test PRIVATE src/gui ${CMAKE_BINARY_DIR}/nr-video_autogen/include)
+target_link_libraries(gui_test PRIVATE Qt6::Widgets Qt6::DBus Qt6::Network Qt6::Svg)
+add_dependencies(gui_test nr-video)
+add_test(NAME gui COMMAND gui_test)
