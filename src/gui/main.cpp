@@ -1,16 +1,18 @@
 // NR Video: the window with the settings, and the icon in the taskbar.
 #include "controller.hpp"
+#include <QAbstractButton>
 #include <QApplication>
-#include <QCheckBox>
+#include <QButtonGroup>
 #include <QCloseEvent>
-#include <QComboBox>
 #include <QDBusConnection>
 #include <QDBusInterface>
 #include <QDesktopServices>
-#include <QFormLayout>
-#include <QGroupBox>
+#include <QFocusEvent>
+#include <QFrame>
+#include <QHBoxLayout>
 #include <QLabel>
 #include <QMenu>
+#include <QPainter>
 #include <QPushButton>
 #include <QSlider>
 #include <QSystemTrayIcon>
@@ -18,66 +20,114 @@
 #include <QVBoxLayout>
 #include <QWidget>
 
+// Neutral grays with one accent, the same as the AMDNR menu
+static const char* kStyle = R"(
+QWidget#window { background: #202022; }
+QLabel { color: #f0f0f1; }
+QLabel#status { font-size: 15pt; font-weight: 600; }
+QLabel#detail, QLabel#value, QLabel#state { color: #a0a0a6; }
+QLabel#caps { color: #a0a0a6; font-size: 8pt; font-weight: 600; letter-spacing: 1px; }
+QLabel#name { color: #c4c4c9; }
+QLabel#name:disabled, QLabel#value:disabled { color: #606066; }
+QFrame#rule { background: #404044; max-height: 1px; min-height: 1px; border: none; }
+QPushButton#pill { color: #a0a0a6; background: transparent; border: 1px solid #404044; border-radius: 6px; padding: 0 8px; min-height: 26px; max-height: 26px; }
+QPushButton#pill:hover { background: #2e2e31; color: #f0f0f1; }
+QPushButton#pill:checked { background: #46464b; border-color: #46464b; color: #f0f0f1; }
+QPushButton#pill:disabled { color: #606066; border-color: #303034; background: transparent; }
+QPushButton#pill:checked:disabled { background: #303034; }
+QPushButton#flat { color: #c4c4c9; background: transparent; border: 1px solid #404044; border-radius: 6px; padding: 0 12px; min-height: 26px; max-height: 26px; }
+QPushButton#flat:hover { background: #2e2e31; color: #f0f0f1; }
+QSlider { min-height: 26px; max-height: 26px; }
+QSlider::groove:horizontal { height: 4px; border-radius: 2px; background: #404044; }
+QSlider::sub-page:horizontal { height: 4px; border-radius: 2px; background: #ed1c24; }
+QSlider::handle:horizontal { width: 14px; height: 14px; margin: -5px 0; border-radius: 7px; background: #f0f0f1; }
+QSlider::sub-page:horizontal:disabled { background: #606066; }
+QSlider::handle:horizontal:disabled { background: #808086; }
+QToolTip { color: #f0f0f1; background: #303034; border: 1px solid #404044; padding: 6px; }
+QMenu { color: #f0f0f1; background: #303034; border: 1px solid #404044; padding: 4px; }
+QMenu::item { padding: 6px 22px; border-radius: 4px; }
+QMenu::item:selected { background: #46464b; }
+QMenu::separator { height: 1px; background: #404044; margin: 4px 8px; }
+)";
+
+// An on/off switch, red when on
+class Switch : public QAbstractButton {
+public:
+    explicit Switch(bool large = false) : w_(large ? 52 : 40), h_(large ? 28 : 22) { setCheckable(true); setCursor(Qt::PointingHandCursor); setFocusPolicy(Qt::TabFocus); }
+    QSize sizeHint() const override { return {w_ + 4, h_ + 4}; }
+protected:
+    void focusInEvent(QFocusEvent* e) override { keys_ = e->reason() == Qt::TabFocusReason || e->reason() == Qt::BacktabFocusReason; QAbstractButton::focusInEvent(e); }
+    void paintEvent(QPaintEvent*) override {
+        QPainter p(this); p.setRenderHint(QPainter::Antialiasing);
+        const QRectF r((width() - w_) / 2.0, (height() - h_) / 2.0, w_, h_);
+        const bool on = isChecked(), live = isEnabled();
+        p.setPen(Qt::NoPen);
+        p.setBrush(!live ? QColor(0x30, 0x30, 0x34) : on ? QColor(0xed, 0x1c, 0x24) : QColor(0x46, 0x46, 0x4b));
+        p.drawRoundedRect(r, h_ / 2.0, h_ / 2.0);
+        const qreal d = h_ - 6;
+        p.setBrush(!live ? QColor(0x60, 0x60, 0x66) : on ? QColor(0xf0, 0xf0, 0xf1) : QColor(0xc4, 0xc4, 0xc9));
+        p.drawEllipse(QRectF(on ? r.right() - d - 3 : r.left() + 3, r.top() + 3, d, d));
+        if (hasFocus() && keys_) { p.setBrush(Qt::NoBrush); p.setPen(QPen(QColor(0xf0, 0xf0, 0xf1), 1)); p.drawRoundedRect(r.adjusted(-1.5, -1.5, 1.5, 1.5), h_ / 2.0 + 1.5, h_ / 2.0 + 1.5); }
+    }
+private:
+    int w_, h_;
+    bool keys_ = false;
+};
+
 class Window : public QWidget {
     Q_OBJECT
     Q_CLASSINFO("D-Bus Interface", "org.nrvideo.Window")
 public:
     explicit Window(Controller& c) : c_(c) {
+        setObjectName("window");
         setWindowTitle("NR Video");
         setWindowIcon(QIcon(":/on.svg"));
-        auto* all = new QVBoxLayout(this);
-        all->setSpacing(12); all->setContentsMargins(18, 18, 18, 18);
+        all_ = new QVBoxLayout(this);
+        all_->setSpacing(6); all_->setContentsMargins(20, 18, 20, 18);
 
         auto* head = new QHBoxLayout;
-        auto* text = new QVBoxLayout;
-        status_ = new QLabel; detail_ = new QLabel;
-        QFont f = status_->font(); f.setPointSizeF(f.pointSizeF() * 1.35); f.setBold(true); status_->setFont(f);
+        auto* text = new QVBoxLayout; text->setSpacing(2);
+        status_ = named(new QLabel, "status"); detail_ = named(new QLabel, "detail");
         detail_->setMinimumHeight(detail_->fontMetrics().height() * 2 + 2);
-        detail_->setAlignment(Qt::AlignTop); detail_->setWordWrap(true);
+        detail_->setAlignment(Qt::AlignTop);
         text->addWidget(status_); text->addWidget(detail_);
-        power_ = new QPushButton; power_->setCheckable(true); power_->setMinimumSize(110, 44);
-        connect(power_, &QPushButton::clicked, &c_, &Controller::setOn);
+        power_ = new Switch(true);
+        power_->setToolTip("Enhance videos");
+        connect(power_, &QAbstractButton::clicked, &c_, &Controller::setOn);
         head->addLayout(text, 1); head->addWidget(power_, 0, Qt::AlignTop);
-        all->addLayout(head);
+        all_->addLayout(head);
 
-        auto* up = new QGroupBox("Upscaling");
-        auto* uf = new QFormLayout(up);
-        uf->addRow("Method", choice("upscaler", {{"FSR 4", "fsr4"}, {"Simple (Lanczos)", "spatial"}, {"Off", "off"}}));
-        auto* su = choice("super", {{"Automatic", "auto"}, {"Off", "1"}, {"1.25×", "1.25"}, {"1.5×", "1.5"}, {"2×", "2"}});
-        su->setToolTip("FSR 4 enlarges the video past the size it is shown at, then it is shrunk back.\nAutomatic: 1.5×, less when the video's frame rate leaves no time for it.");
-        uf->addRow("Super resolution", su);
-        uf->addRow("Sharpening", slider("sharpness"));
-        auto* vr = choice("video", {{"480p", 480}, {"720p", 720}, {"1080p", 1080}, {"1440p", 1440}, {"2160p (4K)", 2160}});
-        vr->setToolTip("Used only when the video's own resolution is not known.\nLocal files, and browsers with the helper, tell it by themselves.");
-        uf->addRow("Video size if unknown", vr);
-        all->addWidget(up);
+        section("UPSCALING");
+        row("Method", pills("upscaler", {{"FSR 4", "fsr4"}, {"Simple", "spatial"}, {"Off", "off"}}),
+            "FSR 4, a simple Lanczos enlargement, or none.");
+        row("Super resolution", pills("super", {{"Auto", "auto"}, {"Off", "1"}, {"1.25×", "1.25"}, {"1.5×", "1.5"}, {"2×", "2"}}),
+            "FSR 4 enlarges the video past the size it is shown at, then it is shrunk back.\nAuto: 1.5×, less when the video's frame rate leaves no time for it.");
+        row("Sharpening", slider("sharpness"));
+        row("Assumed size", pills("video", {{"480p", 480}, {"720p", 720}, {"1080p", 1080}, {"1440p", 1440}, {"4K", 2160}}),
+            "Used only when the video's own resolution is not known.\nLocal files, and browsers with the helper, tell it by themselves.");
 
-        auto* nr = new QGroupBox("Neural rendering, one pass");
-        auto* nf = new QFormLayout(nr);
-        nf->addRow("", check("nr", "Apply NR to the video"));
-        nf->addRow("Quality", choice("quality", {{"Fastest", 5}, {"Fast", 4}, {"Balanced", 3}, {"High", 2}, {"Native", 1}}));
-        nf->addRow("Strength", slider("strength"));
-        nf->addRow("", check("steady", "Steady lighting (less flicker)"));
-        all->addWidget(nr);
+        section("NEURAL RENDERING");
+        auto* nr = toggle("nr");
+        row("Neural rendering", nr, "One pass of neural rendering on the video.");
+        needNr_ << row("Quality", pills("quality", {{"Fastest", 5}, {"Fast", 4}, {"Balanced", 3}, {"High", 2}, {"Native", 1}}));
+        needNr_ << row("Strength", slider("strength"));
+        needNr_ << row("Steady lighting", toggle("steady"), "Less flicker.");
+        connect(nr, &QAbstractButton::toggled, this, &Window::dim);
+        dim();
 
-        auto* so = check("sound", "Keep the sound in step (holds it by the picture's delay)");
-        so->setToolTip("Measured all the time and adjusted over four seconds.\nIn a browser it applies to the sound of all its tabs.");
-        all->addWidget(so);
+        section("PLAYBACK");
+        row("Sound in step", toggle("sound"), "Holds the sound back by the picture's delay.\nMeasured all the time and adjusted over four seconds.\nIn a browser it applies to the sound of all its tabs.");
+        row("Compare", slider("compare"), "Left of the line: the player's own picture.");
 
-        auto* cmp = new QGroupBox("Compare");
-        auto* cf = new QFormLayout(cmp);
-        auto* cs = slider("compare");
-        cs->setToolTip("Left of the line: the player's own picture");
-        cf->addRow("Original up to", cs);
-        all->addWidget(cmp);
-
-        auto* help = new QHBoxLayout;
-        helper_ = new QLabel; helper_->setWordWrap(true);
-        auto* open = new QPushButton("Show folder");
+        all_->addSpacing(8); all_->addWidget(rule()); all_->addSpacing(4);
+        auto* open = named(new QPushButton("Show folder"), "flat");
+        open->setCursor(Qt::PointingHandCursor);
         connect(open, &QPushButton::clicked, this, [] { QDesktopServices::openUrl(QUrl::fromLocalFile(QCoreApplication::applicationDirPath() + "/extension")); });
-        help->addWidget(helper_, 1); help->addWidget(open);
-        all->addLayout(help);
-        all->addStretch();
+        helper_ = named(new QLabel, "state");
+        auto* foot = new QWidget; auto* fl = new QHBoxLayout(foot); fl->setContentsMargins(0, 0, 0, 0); fl->setSpacing(10);
+        fl->addWidget(helper_, 1); fl->addWidget(open);
+        row("Browser helper", foot, "Tells the app where the video is in a page and how large it really is.\nWithout it, a video in a page is found by its movement.");
+        all_->addStretch();
 
         toggle_ = menu_.addAction("Enhance videos");
         toggle_->setCheckable(true);
@@ -93,7 +143,7 @@ public:
         connect(&c_, &Controller::changed, this, &Window::refresh);
         refresh();
         tray_.show();
-        setMinimumWidth(460);
+        setFixedWidth(500);
     }
 
 public Q_SLOTS:
@@ -105,42 +155,71 @@ protected:
     void closeEvent(QCloseEvent* e) override { if (QSystemTrayIcon::isSystemTrayAvailable()) { hide(); e->ignore(); } else qApp->quit(); }
 
 private:
-    QComboBox* choice(const QString& key, const QList<QPair<QString, QVariant>>& items) {
-        auto* b = new QComboBox;
-        for (auto& [t, v] : items) b->addItem(t, v);
-        for (int i = 0; i < b->count(); ++i) if (b->itemData(i).toString() == c_.value(key).toString()) b->setCurrentIndex(i);
-        connect(b, &QComboBox::currentIndexChanged, this, [this, b, key] { c_.setValue(key, b->currentData()); });
-        return b;
+    template <class T> static T* named(T* w, const char* name) { w->setObjectName(name); return w; }
+    static QWidget* rule() { auto* r = new QFrame; r->setObjectName("rule"); return r; }
+    void section(const char* title) {
+        all_->addSpacing(10);
+        all_->addWidget(named(new QLabel(title), "caps"));
+        all_->addWidget(rule());
+        all_->addSpacing(2);
     }
-    QCheckBox* check(const QString& key, const QString& text) {
-        auto* b = new QCheckBox(text);
+    // One line: a name on the left, its control on the right. The explanation is the tooltip.
+    QWidget* row(const QString& name, QWidget* control, const QString& tip = {}) {
+        auto* w = new QWidget; auto* l = new QHBoxLayout(w); l->setContentsMargins(0, 0, 0, 0); l->setSpacing(12);
+        auto* n = named(new QLabel(name), "name"); n->setFixedWidth(128);
+        l->addWidget(n);
+        if (qobject_cast<QAbstractButton*>(control)) { l->addStretch(1); l->addWidget(control); }
+        else l->addWidget(control, 1);
+        w->setFixedHeight(30);
+        if (!tip.isEmpty()) w->setToolTip(tip);
+        all_->addWidget(w);
+        return w;
+    }
+    QWidget* pills(const QString& key, const QList<QPair<QString, QVariant>>& items) {
+        auto* w = new QWidget; auto* l = new QHBoxLayout(w); l->setContentsMargins(0, 0, 0, 0); l->setSpacing(6);
+        auto* g = new QButtonGroup(w);
+        for (auto& [t, v] : items) {
+            auto* b = named(new QPushButton(t), "pill");
+            b->setCheckable(true); b->setCursor(Qt::PointingHandCursor);
+            b->setChecked(v.toString() == c_.value(key).toString());
+            g->addButton(b); l->addWidget(b, 1);
+            const QVariant value = v;
+            connect(b, &QPushButton::clicked, this, [this, key, value] { c_.setValue(key, value); });
+        }
+        return w;
+    }
+    Switch* toggle(const QString& key) {
+        auto* b = new Switch;
         b->setChecked(c_.value(key).toBool());
-        connect(b, &QCheckBox::toggled, this, [this, key](bool v) { c_.setValue(key, v); });
+        connect(b, &QAbstractButton::toggled, this, [this, key](bool v) { c_.setValue(key, v); });
         return b;
     }
     QWidget* slider(const QString& key) {
-        auto* w = new QWidget; auto* l = new QHBoxLayout(w); l->setContentsMargins(0, 0, 0, 0);
-        auto* s = new QSlider(Qt::Horizontal); auto* n = new QLabel;
+        auto* w = new QWidget; auto* l = new QHBoxLayout(w); l->setContentsMargins(0, 0, 0, 0); l->setSpacing(10);
+        auto* s = new QSlider(Qt::Horizontal); auto* n = named(new QLabel, "value");
         s->setRange(0, 100); s->setValue(qRound(c_.value(key).toDouble() * 100));
-        n->setMinimumWidth(n->fontMetrics().horizontalAdvance("100 %")); n->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+        n->setFixedWidth(n->fontMetrics().horizontalAdvance("100 %")); n->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
         const auto show = [n](int v) { n->setText(v ? QString::number(v) + " %" : QString("Off")); };
         show(s->value());
         connect(s, &QSlider::valueChanged, this, [this, key, show](int v) { show(v); c_.setValue(key, v / 100.0); });
         l->addWidget(s, 1); l->addWidget(n);
         return w;
     }
+    void dim() { for (auto* w : needNr_) w->setEnabled(c_.value("nr").toBool()); }
     void refresh() {
         status_->setText(c_.status());
-        detail_->setText(c_.on() || !c_.detail().isEmpty() ? c_.detail() : QString("Videos look the way the player shows them"));
-        power_->setChecked(c_.on()); power_->setText(c_.on() ? "Turn off" : "Turn on");
+        detail_->setText(c_.detail());
+        power_->setChecked(c_.on());
         toggle_->setChecked(c_.on());
-        helper_->setText(c_.helperSeen() ? "Browser helper: connected" : "Browser helper: not seen yet. Without it, a video in a page is found by its movement.");
+        helper_->setText(c_.helperSeen() ? "Connected" : "Not seen yet");
         if (icon_ != int(c_.on())) { icon_ = c_.on(); tray_.setIcon(QIcon(c_.on() ? ":/on.svg" : ":/off.svg")); }
         tray_.setToolTip("NR Video: " + c_.status());
     }
     Controller& c_;
+    QVBoxLayout* all_;
     QLabel *status_, *detail_, *helper_;
-    QPushButton* power_;
+    Switch* power_;
+    QList<QWidget*> needNr_;
     QMenu menu_;
     QAction* toggle_;
     QSystemTrayIcon tray_;
@@ -151,6 +230,8 @@ int main(int argc, char** argv) {
     QApplication app(argc, argv);
     app.setApplicationName("nr-video"); app.setApplicationDisplayName("NR Video"); app.setDesktopFileName("nr-video");
     app.setQuitOnLastWindowClosed(false);
+    app.setStyle("Fusion");
+    app.setStyleSheet(kStyle);
     auto bus = QDBusConnection::sessionBus();
     if (!bus.registerService("org.nrvideo.App")) {   // already running: bring that one up
         QDBusInterface("org.nrvideo.App", "/Window", "org.nrvideo.Window").call(app.arguments().contains("--toggle") ? "toggle" : "present");

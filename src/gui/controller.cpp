@@ -128,8 +128,8 @@ void Controller::line(const QString& l) {
         QString path = x("source");
         if (v["enlarged"] == "1") path += (x("super") != size ? QString(" → ") + x("super") : QString()) + " → " + size;
         else if (x("super") != size) path = size + " → " + x("super") + " → " + size;
-        else path = size + ", no super resolution: only NR is applied";
-        say("Enhancing " + name_, path + "\n" + QString::number(qRound(v["fps"].toDouble())) + " frames per second, " + v["total"] + " ms each" + (v["held"].toInt() ? ", sound held " + QString::number(qRound(v["sound"].toDouble())) + " ms" : QString()));
+        else path = size + ", NR only";
+        say("Enhancing " + name_, path + "\n" + QString::number(qRound(v["fps"].toDouble())) + " fps  ·  " + v["total"] + " ms" + (v["held"].toInt() ? "  ·  sound +" + QString::number(qRound(v["sound"].toDouble())) + " ms" : QString()));
         choose();
     }
 }
