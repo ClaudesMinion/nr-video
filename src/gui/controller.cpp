@@ -15,10 +15,10 @@
 #include <cstdio>
 
 static const QHash<QString, QVariant> kDefaults = {
-    {"upscaler", "fsr4"}, {"super", "auto"}, {"video", 1080}, {"sharpness", 0.0}, {"nr", true}, {"quality", 4}, {"strength", 1.0}, {"steady", true}, {"compare", 0.0}, {"sound", true},
+    {"upscaler", "fsr4"}, {"super", "auto"}, {"video", 1080}, {"sharpness", 0.0}, {"nr", true}, {"quality", 4}, {"strength", 1.0}, {"steady", true}, {"compare", 0.0}, {"sound", true}, {"frames", 1},
     {"browsers", QStringList{"google-chrome", "chromium", "chromium-browser", "brave-browser", "microsoft-edge", "vivaldi-stable", "firefox", "librewolf", "zen"}},
     {"players", QStringList{"mpv", "vlc", "org.kde.haruna", "haruna", "org.kde.dragonplayer", "dragonplayer", "io.github.celluloid_player.celluloid", "smplayer", "mpc-qt", "org.gnome.totem", "org.gnome.showtime", "com.github.rafostar.clapper"}}};
-static const QStringList kEngineKeys = {"upscaler", "super", "video", "sharpness", "nr", "quality", "strength", "steady", "compare"};
+static const QStringList kEngineKeys = {"upscaler", "super", "video", "sharpness", "nr", "quality", "strength", "steady", "compare", "frames"};
 
 static QString runtimeDir() { return QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation); }
 
@@ -41,7 +41,7 @@ Controller::Controller(QObject* parent) : QObject(parent), settings_("nr-video",
     });
     connect(&engine_, &QProcess::finished, this, [this] {
         ready_ = false; forget();
-        if (!on_) return;
+        if (!on_ || restarting_) return;
         if (!failed_ && ++crashes_ <= 3) { say("The engine stopped, starting it again"); startEngine(); }
         else { on_ = false; loadScript(false); if (!failed_) say("Error", "The engine keeps stopping"); Q_EMIT changed(); }
     });
@@ -58,6 +58,11 @@ QVariant Controller::value(const QString& k) const { return settings_.value(k, k
 void Controller::setValue(const QString& k, const QVariant& v) {
     if (value(k) == v) return;
     settings_.setValue(k, v);
+    if (k == "frames" && v.toInt() > 1 && !frames_ && engine_.state() != QProcess::NotRunning) {   // lsfg-vk can only be there from the start
+        restarting_ = true; stopEngine(); restarting_ = false;
+        say("Starting"); startEngine();
+        return;
+    }
     if (kEngineKeys.contains(k)) sendSettings(); else choose();
 }
 
@@ -84,8 +89,9 @@ void Controller::setOn(bool on) {
 }
 
 void Controller::startEngine() {
-    buffer_.clear();
-    engine_.start(QCoreApplication::applicationDirPath() + "/nr-video-engine", QStringList{});
+    buffer_.clear(); problem_.clear();
+    frames_ = value("frames").toInt() > 1;
+    engine_.start(QCoreApplication::applicationDirPath() + "/nr-video-engine", frames_ ? QStringList{"--frames"} : QStringList{});
 }
 
 void Controller::stopEngine() {
@@ -118,7 +124,7 @@ void Controller::line(const QString& l) {
     if (log) std::fprintf(stderr, "%s\n", qUtf8Printable(l));
     if (l == "ready") { ready_ = true; sendSettings(); say("Waiting for a video"); choose(); }
     else if (l.startsWith("error ")) { failed_ = true; say("Error", l.mid(6)); }
-    else if (l.startsWith("problem ")) { if (l.size() > 8) say("Problem", l.mid(8)); }
+    else if (l.startsWith("problem ")) { problem_ = l.mid(8); if (!problem_.isEmpty()) say("Problem", problem_); }
     else if (l.startsWith("stats ")) {
         crashes_ = 0; failed_ = false;
         QHash<QString, QString> v;
@@ -129,7 +135,10 @@ void Controller::line(const QString& l) {
         if (v["enlarged"] == "1") path += (x("super") != size ? QString(" → ") + x("super") : QString()) + " → " + size;
         else if (x("super") != size) path = size + " → " + x("super") + " → " + size;
         else path = size + ", NR only";
-        say("Enhancing " + name_, path + "\n" + QString::number(qRound(v["fps"].toDouble())) + " fps  ·  " + v["total"] + " ms" + (v["held"].toInt() ? "  ·  sound +" + QString::number(qRound(v["sound"].toDouble())) + " ms" : QString()));
+        const int times = std::max(1, v["times"].toInt());
+        const QString fps = QString::number(qRound(v["fps"].toDouble())) + (times > 1 ? " → " + QString::number(qRound(v["fps"].toDouble() * times)) : QString());
+        if (!problem_.isEmpty()) path = problem_;
+        say("Enhancing " + name_, path + "\n" + fps + " fps  ·  " + v["total"] + " ms" + (v["held"].toInt() ? "  ·  sound +" + QString::number(qRound(v["sound"].toDouble())) + " ms" : QString()));
         choose();
     }
 }

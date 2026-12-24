@@ -33,17 +33,20 @@ struct Gpu {
     VkDevice device{};
     VkQueue queue{};
     uint32_t family{};
+    VkQueue show_queue{};        // compute only: pictures reach the screen on time while the other queue is busy with the next one
+    uint32_t show_family{};
+    bool layered{};              // our layer below lsfg-vk is there
     float timestamp_ns{};
     std::string name;
     VkPhysicalDeviceMemoryProperties mem{};
     VkSampler linear{};
     PFN_vkCmdPushDescriptorSetKHR push_descriptors{};
 
-    // wayland: also enable the surface and swapchain extensions
-    void create(bool wayland);
+    // wayland: also enable the surface and swapchain extensions. layer: put our layer below lsfg-vk, for frame generation
+    void create(bool wayland, bool layer = false);
     void destroy();
     uint32_t memory_type(uint32_t bits, VkMemoryPropertyFlags want) const;
-    Image image(uint32_t w, uint32_t h, VkFormat f, VkImageUsageFlags usage);
+    Image image(uint32_t w, uint32_t h, VkFormat f, VkImageUsageFlags usage, bool shared = false);   // shared: used by both queues
     VkImageView make_view(VkImage image, VkFormat f);
     void free(Image& i);
     Buffer buffer(VkDeviceSize bytes, VkBufferUsageFlags usage);   // host visible, mapped

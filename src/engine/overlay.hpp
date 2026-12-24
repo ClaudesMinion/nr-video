@@ -3,6 +3,7 @@
 #include "vk.hpp"
 #include <functional>
 #include <map>
+#include <mutex>
 #include <wayland-client.h>
 struct zwlr_layer_shell_v1; struct zwlr_layer_surface_v1; struct zkde_screencast_unstable_v1; struct zkde_screencast_stream_unstable_v1;
 struct wp_presentation; struct wp_viewporter; struct wp_viewport; struct wp_fractional_scale_manager_v1; struct wp_fractional_scale_v1;
@@ -32,9 +33,10 @@ struct WindowStream {
     void close();
 };
 
+// May be used from two threads: the engine's, and the one that shows frames when their time comes. It draws on a GPU queue of its own.
 class Overlay {
 public:
-    Overlay(Gpu& gpu, Wayland& wl) : gpu_(gpu), wl_(wl) {}
+    Overlay(Gpu& gpu, Wayland& wl);
     ~Overlay() { hide(); }
     void show(wl_output* output);
     void hide();
@@ -43,19 +45,23 @@ public:
     void size(uint32_t& w, uint32_t& h) const;            // in real pixels
     // Shows the picture with its corner at x, y (real pixels), inside clip, with holes where cuts are. Null: an empty sheet.
     struct Box { int x0, y0, x1, y1; };
-    bool present(Image* picture, int x, int y, Box clip, const std::vector<Box>& cuts);
+    // seen: called on the engine's thread with the time it really reached the screen, monotonic ns.
+    using Seen = std::function<void(int64_t)>;
+    bool present(Image* picture, int x, int y, Box clip, const std::vector<Box>& cuts, Seen seen = nullptr);
     double scale() const { return scale_ / 120.0; }
     // set by the listeners
     void configure(uint32_t serial, uint32_t w, uint32_t h);
-    void set_scale(uint32_t s) { if (s != scale_) { scale_ = s; stale_ = true; } }
+    void set_scale(uint32_t s) { std::lock_guard g(lock_); if (s != scale_) { scale_ = s; stale_ = true; } }
     bool closed = false;
-    // For the next present: called with the time it really reached the screen, monotonic ns
-    std::function<void(int64_t)> on_screen;
 
 private:
     void make_swapchain();
     void drop_swapchain();
     Gpu& gpu_; Wayland& wl_;
+    std::recursive_mutex lock_;
+    // the screen's own functions, past lsfg-vk: it would make frames of the whole sheet
+    PFN_vkCreateSwapchainKHR create_chain_{}; PFN_vkDestroySwapchainKHR destroy_chain_{}; PFN_vkGetSwapchainImagesKHR chain_images_{};
+    PFN_vkAcquireNextImageKHR acquire_{}; PFN_vkQueuePresentKHR present_{};
     wl_surface* surface_{};
     zwlr_layer_surface_v1* layer_{};
     wp_viewport* viewport_{};

@@ -10,9 +10,16 @@ in a window, in the middle of a web page, or full screen. Games are never touche
 2. The video's part of it is brought back to the video's own size.
 3. FSR 4 enlarges it beyond the size it is shown at (1.5x by default), and it is scaled down again: super resolution.
 4. One pass of [DLSSNR-RDNA3](https://github.com/ClaudesMinion/linux-amdnr-rdna3) (`libamdnr_vk`).
-5. The result is laid over the video. Clicks go through to the player; windows above the video stay above it.
+5. If wanted, LSFG (Lossless Scaling) makes one or two frames in between: 2x or 3x.
+6. The result is laid over the video. Clicks go through to the player; windows above the video stay above it.
 
 A video that is already as large as its place on the screen goes through the same steps, with FSR's sharpening added: without it, this would soften the picture.
+
+**LSFG.** Off, 2x or 3x under "Frame generation". It uses the installed lsfg-vk 2 and the `lsfg-vk.dll` of Lossless Scaling from Steam, both unchanged;
+`~/.config/lsfg-vk/conf.toml` is only read. lsfg-vk is made for games: it would work on the whole sheet over the screen and show its frames right
+behind each other. So the video alone is shown to it on a surface that is no screen, a small Vulkan layer of ours below it (`src/layer`) collects the
+frames, and the engine shows each at its time, evenly spread. Nothing is made up across a scene cut. The picture comes later by half (2x) or two thirds (3x)
+of a video frame plus the time to work on it, and the sound follows. More frames than the screen can show are left out: 60 fps at 3x is 180.
 
 **Sound.** The picture comes out a little later than the player meant it to. That delay is measured on every frame, and the player's sound is held
 back by the same amount. It moves there over four seconds, so the change is not heard. Nothing to set; "Sound in step" turns it off.
@@ -54,20 +61,30 @@ How it looks against the original, for FSR 4 alone (video scaled down first, the
 So it is clearly sharper with small videos, and not a gain when the video is already nearly as large as the screen. It adds detail that looks right;
 it does not bring back the original.
 
+LSFG adds 2 to 5 ms per video frame at 2560x1600, about 1 ms in a page. Frames left out of a clip and made again by it, against the real ones
+(720p, higher is closer):
+
+| Film scene | Frame before, repeated | LSFG 2x | LSFG 3x |
+| --- | --- | --- | --- |
+| fast motion | 27.4 dB (3x: 25.3) | 36.1 dB | 34.3 dB |
+| moderate | 35.6 dB (3x: 34.0) | 36.1 dB | 35.4 dB |
+| calm | 43.1 dB (3x: 39.7) | 45.6 dB | 43.8 dB |
+
 ## Limits
 
 - Protected streams (Netflix and the like) may reach the app as black. Not tested.
 - The sound of the whole browser is held, not only of the one tab: a browser plays everything through one program.
 - When it switches on or off there can be one very short break in the player's sound.
 - One video at a time.
-- About 1.2 GB of graphics memory while on.
+- About 1.2 GB of graphics memory while on; 2.1 GB measured full screen at 2560x1600 with LSFG.
 - The first second of a video, and a moment after resizing, show the player's own picture.
 
 ## Tests
 
-`ctest --test-dir build` checks the sound delay and every control of the window. `build/nrv-bench` measures picture and time on a file. `build/hold_try <pid> <ms> <seconds>` holds one program's sound.
+`ctest --test-dir build` checks the sound delay, the timing of LSFG's frames and every control of the window. `build/fg_bench` scores LSFG on a file. `build/nrv-bench` measures picture and time on a file. `build/hold_try <pid> <ms> <seconds>` holds one program's sound.
 
 ## Built on
 
+- [lsfg-vk](https://lsfg-vk.dev) and Lossless Scaling; used as installed, not included
 - [fsr4-vk](https://github.com/Astyyyyy/fsr4-vk) (GPL-3), AMD FSR 4.1.1 on Vulkan; loaded, not included
 - DLSSNR-RDNA3 (GPL-3)

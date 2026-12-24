@@ -2,6 +2,7 @@
 #include "overlay.hpp"
 #include "fractional-scale-v1-client.h"
 #include "presentation-time-client.h"
+#include "framegen.hpp"
 #include "viewporter-client.h"
 #include "wlr-layer-shell-unstable-v1-client.h"
 #include "zkde-screencast-unstable-v1-client.h"
@@ -71,7 +72,15 @@ static const zwlr_layer_surface_v1_listener kLayer = {
     [](void* d, zwlr_layer_surface_v1*) { static_cast<Overlay*>(d)->closed = true; }};
 static const wp_fractional_scale_v1_listener kScale = {[](void* d, wp_fractional_scale_v1*, uint32_t s) { static_cast<Overlay*>(d)->set_scale(s); }};
 
+Overlay::Overlay(Gpu& gpu, Wayland& wl) : gpu_(gpu), wl_(wl) {
+    const PFN_vkGetDeviceProcAddr from = below(gpu);
+    const auto get = [&](auto& f, const char* n) { f = reinterpret_cast<std::remove_reference_t<decltype(f)>>(from(gpu.device, n)); };
+    get(create_chain_, "vkCreateSwapchainKHR"); get(destroy_chain_, "vkDestroySwapchainKHR"); get(chain_images_, "vkGetSwapchainImagesKHR");
+    get(acquire_, "vkAcquireNextImageKHR"); get(present_, "vkQueuePresentKHR");
+}
+
 void Overlay::show(wl_output* output) {
+    std::lock_guard g(lock_);
     hide();
     surface_ = wl_compositor_create_surface(wl_.compositor);
     viewport_ = wp_viewporter_get_viewport(wl_.viewporter, surface_);
@@ -90,6 +99,7 @@ void Overlay::show(wl_output* output) {
 }
 
 void Overlay::configure(uint32_t serial, uint32_t w, uint32_t h) {
+    std::lock_guard g(lock_);
     zwlr_layer_surface_v1_ack_configure(layer_, serial);
     if (w != w_ || h != h_) stale_ = true;
     w_ = w; h_ = h; configured_ = true;
@@ -102,18 +112,19 @@ void Overlay::size(uint32_t& w, uint32_t& h) const {
 
 void Overlay::drop_swapchain() {
     if (!pool_) return;
-    vkQueueWaitIdle(gpu_.queue);
+    vkQueueWaitIdle(gpu_.show_queue);
     for (auto& i : images_) vkDestroyImageView(gpu_.device, i.view, nullptr);
     images_.clear();
     for (auto s : done_) vkDestroySemaphore(gpu_.device, s, nullptr);
     done_.clear();
-    if (chain_) vkDestroySwapchainKHR(gpu_.device, chain_, nullptr);
+    if (chain_) destroy_chain_(gpu_.device, chain_, nullptr);
     chain_ = {};
 }
 
 void Overlay::hide() {
+    std::lock_guard g(lock_);
     drop_swapchain();
-    if (pool_) vkQueueWaitIdle(gpu_.queue);
+    if (pool_) vkQueueWaitIdle(gpu_.show_queue);
     if (got_) vkDestroySemaphore(gpu_.device, got_, nullptr);
     if (fence_) vkDestroyFence(gpu_.device, fence_, nullptr);
     if (pool_) vkDestroyCommandPool(gpu_.device, pool_, nullptr);
@@ -133,14 +144,15 @@ void Overlay::make_swapchain() {
     if (!vk_surface_) {
         VkWaylandSurfaceCreateInfoKHR si{VK_STRUCTURE_TYPE_WAYLAND_SURFACE_CREATE_INFO_KHR, nullptr, 0, wl_.display, surface_};
         NRV_CHECK(vkCreateWaylandSurfaceKHR(gpu_.instance, &si, nullptr, &vk_surface_));
-        VkBool32 ok = VK_FALSE;
-        vkGetPhysicalDeviceSurfaceSupportKHR(gpu_.physical, gpu_.family, vk_surface_, &ok);
+        // not vkGetPhysicalDeviceSurfaceSupportKHR: lsfg-vk answers that one, and only for the queues it can work on itself
+        const auto can = PFN_vkGetPhysicalDeviceWaylandPresentationSupportKHR(vkGetInstanceProcAddr(gpu_.instance, "vkGetPhysicalDeviceWaylandPresentationSupportKHR"));
+        const bool ok = can && can(gpu_.physical, gpu_.show_family, wl_.display);
         if (!ok) throw std::runtime_error("the GPU cannot draw on the overlay");
         VkSemaphoreCreateInfo sc{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
         NRV_CHECK(vkCreateSemaphore(gpu_.device, &sc, nullptr, &got_));
         VkFenceCreateInfo fc{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
         NRV_CHECK(vkCreateFence(gpu_.device, &fc, nullptr, &fence_));
-        VkCommandPoolCreateInfo pc{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr, VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, gpu_.family};
+        VkCommandPoolCreateInfo pc{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr, VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, gpu_.show_family};
         NRV_CHECK(vkCreateCommandPool(gpu_.device, &pc, nullptr, &pool_));
         VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, pool_, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
         NRV_CHECK(vkAllocateCommandBuffers(gpu_.device, &ai, &cmd_));
@@ -164,10 +176,10 @@ void Overlay::make_swapchain() {
     ci.imageExtent = extent_; ci.imageArrayLayers = 1; ci.imageUsage = VK_IMAGE_USAGE_STORAGE_BIT; ci.preTransform = caps.currentTransform;
     ci.compositeAlpha = VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR;
     ci.presentMode = VK_PRESENT_MODE_MAILBOX_KHR; ci.clipped = VK_TRUE;
-    NRV_CHECK(vkCreateSwapchainKHR(gpu_.device, &ci, nullptr, &chain_));
-    vkGetSwapchainImagesKHR(gpu_.device, chain_, &n, nullptr);
+    NRV_CHECK(create_chain_(gpu_.device, &ci, nullptr, &chain_));
+    chain_images_(gpu_.device, chain_, &n, nullptr);
     std::vector<VkImage> raw(n);
-    vkGetSwapchainImagesKHR(gpu_.device, chain_, &n, raw.data());
+    chain_images_(gpu_.device, chain_, &n, raw.data());
     images_.resize(n);
     for (uint32_t k = 0; k < n; ++k) { images_[k].handle = raw[k]; images_[k].view = gpu_.make_view(raw[k], pick.format); }
     done_.resize(n);
@@ -176,7 +188,7 @@ void Overlay::make_swapchain() {
     stale_ = false;
 }
 
-using Seen = std::function<void(int64_t)>;
+using Seen = Overlay::Seen;
 static const wp_presentation_feedback_listener kSeen = {
     [](void*, struct wp_presentation_feedback*, wl_output*) {},
     [](void* d, struct wp_presentation_feedback* f, uint32_t hi, uint32_t lo, uint32_t ns, uint32_t, uint32_t, uint32_t, uint32_t) {
@@ -186,11 +198,12 @@ static const wp_presentation_feedback_listener kSeen = {
     },
     [](void* d, struct wp_presentation_feedback* f) { delete static_cast<Seen*>(d); wp_presentation_feedback_destroy(f); }};
 
-bool Overlay::present(Image* p, int x, int y, Box clip, const std::vector<Box>& cuts) {
+bool Overlay::present(Image* p, int x, int y, Box clip, const std::vector<Box>& cuts, Seen seen) {
+    std::lock_guard g(lock_);
     if (!ready()) return false;
     if (!chain_ || stale_) make_swapchain();
     uint32_t k = 0;
-    VkResult r = vkAcquireNextImageKHR(gpu_.device, chain_, 100'000'000, got_, nullptr, &k);
+    VkResult r = acquire_(gpu_.device, chain_, 100'000'000, got_, nullptr, &k);
     if (r == VK_TIMEOUT || r == VK_NOT_READY) return false;
     if (r == VK_ERROR_OUT_OF_DATE_KHR) { stale_ = true; return false; }
     if (r != VK_SUBOPTIMAL_KHR) check(r, "vkAcquireNextImageKHR");
@@ -208,11 +221,10 @@ bool Overlay::present(Image* p, int x, int y, Box clip, const std::vector<Box>& 
     NRV_CHECK(vkEndCommandBuffer(cmd_));
     const VkPipelineStageFlags at = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 1, &got_, &at, 1, &cmd_, 1, &done_[k]};
-    NRV_CHECK(vkQueueSubmit(gpu_.queue, 1, &si, fence_));
-    if (on_screen && wl_.presentation) wp_presentation_feedback_add_listener(wp_presentation_feedback(wl_.presentation, surface_), &kSeen, new Seen(std::move(on_screen)));
-    on_screen = nullptr;
+    NRV_CHECK(vkQueueSubmit(gpu_.show_queue, 1, &si, fence_));
+    if (seen && wl_.presentation) wp_presentation_feedback_add_listener(wp_presentation_feedback(wl_.presentation, surface_), &kSeen, new Seen(std::move(seen)));
     VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, nullptr, 1, &done_[k], 1, &chain_, &k, nullptr};
-    r = vkQueuePresentKHR(gpu_.queue, &pi);
+    r = present_(gpu_.show_queue, &pi);
     NRV_CHECK(vkWaitForFences(gpu_.device, 1, &fence_, VK_TRUE, 5'000'000'000ull));
     NRV_CHECK(vkResetFences(gpu_.device, 1, &fence_));
     if (r == VK_ERROR_OUT_OF_DATE_KHR) { stale_ = true; return false; }

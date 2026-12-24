@@ -1,5 +1,6 @@
 #include "vk.hpp"
 #include "amdnr_vk.h"
+#include "catch.h"
 #include <cstring>
 
 namespace nrv {
@@ -10,17 +11,23 @@ void check(VkResult r, const char* what) {
     if (r != VK_SUCCESS) throw std::runtime_error(std::string(what) + " failed: VkResult " + std::to_string(r));
 }
 
-void Gpu::create(bool wayland) {
+void Gpu::create(bool wayland, bool layer) {
     VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
     app.pApplicationName = "NR Video";
     app.apiVersion = VK_API_VERSION_1_3;
     std::vector<const char*> iext;
     if (wayland) iext = {"VK_KHR_surface", "VK_KHR_wayland_surface"};
+    if (layer) { if (!wayland) iext.push_back("VK_KHR_surface"); iext.push_back("VK_EXT_headless_surface"); }
     VkInstanceCreateInfo ii{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
     ii.pApplicationInfo = &app;
     ii.enabledExtensionCount = uint32_t(iext.size());
     ii.ppEnabledExtensionNames = iext.data();
-    NRV_CHECK(vkCreateInstance(&ii, nullptr, &instance));
+    static const char* const ours = NRV_CATCH_LAYER;
+    if (layer) { ii.enabledLayerCount = 1; ii.ppEnabledLayerNames = &ours; }
+    layered = layer;
+    VkResult made = vkCreateInstance(&ii, nullptr, &instance);
+    if (made == VK_ERROR_LAYER_NOT_PRESENT && layer) { ii.enabledLayerCount = 0; layered = false; made = vkCreateInstance(&ii, nullptr, &instance); }
+    check(made, "vkCreateInstance");
 
     uint32_t n = 0;
     vkEnumeratePhysicalDevices(instance, &n, nullptr);
@@ -43,6 +50,9 @@ void Gpu::create(bool wayland) {
     for (uint32_t i = 0; i < n && family == ~0u; ++i)
         if ((q[i].queueFlags & (VK_QUEUE_COMPUTE_BIT | VK_QUEUE_GRAPHICS_BIT)) == (VK_QUEUE_COMPUTE_BIT | VK_QUEUE_GRAPHICS_BIT)) family = i;
     if (family == ~0u) throw std::runtime_error("no graphics and compute queue");
+    show_family = family;
+    for (uint32_t i = 0; i < n && show_family == family; ++i)
+        if ((q[i].queueFlags & VK_QUEUE_COMPUTE_BIT) && !(q[i].queueFlags & VK_QUEUE_GRAPHICS_BIT)) show_family = i;
 
     uint32_t en = 0;
     vkEnumerateDeviceExtensionProperties(physical, nullptr, &en, nullptr);
@@ -55,7 +65,7 @@ void Gpu::create(bool wayland) {
     ext.assign(ae, ae + an);
     std::vector<const char*> need = {"VK_KHR_push_descriptor", "VK_EXT_descriptor_buffer", "VK_KHR_external_memory_fd",
                                      "VK_EXT_external_memory_dma_buf", "VK_EXT_image_drm_format_modifier"};
-    if (wayland) need.push_back("VK_KHR_swapchain");
+    if (wayland || layer) need.push_back("VK_KHR_swapchain");
     for (auto e : need) {
         if (!has(e)) throw std::runtime_error(std::string("the GPU driver lacks ") + e);
         ext.push_back(e);
@@ -89,13 +99,15 @@ void Gpu::create(bool wayland) {
     f12.bufferDeviceAddressCaptureReplay = VK_FALSE;
 
     float prio = 1.0f;
-    VkDeviceQueueCreateInfo qi{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
-    qi.queueFamilyIndex = family; qi.queueCount = 1; qi.pQueuePriorities = &prio;
+    VkDeviceQueueCreateInfo qi[2]{{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO}, {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO}};
+    qi[0].queueFamilyIndex = family; qi[1].queueFamilyIndex = show_family;
+    for (auto& x : qi) { x.queueCount = 1; x.pQueuePriorities = &prio; }
     VkDeviceCreateInfo di{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &f};
-    di.queueCreateInfoCount = 1; di.pQueueCreateInfos = &qi;
+    di.queueCreateInfoCount = show_family == family ? 1 : 2; di.pQueueCreateInfos = qi;
     di.enabledExtensionCount = uint32_t(ext.size()); di.ppEnabledExtensionNames = ext.data();
     NRV_CHECK(vkCreateDevice(physical, &di, nullptr, &device));
     vkGetDeviceQueue(device, family, 0, &queue);
+    vkGetDeviceQueue(device, show_family, 0, &show_queue);
     push_descriptors = PFN_vkCmdPushDescriptorSetKHR(vkGetDeviceProcAddr(device, "vkCmdPushDescriptorSetKHR"));
 
     VkSamplerCreateInfo si{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
@@ -126,12 +138,14 @@ VkImageView Gpu::make_view(VkImage image, VkFormat f) {
     return v;
 }
 
-Image Gpu::image(uint32_t w, uint32_t h, VkFormat f, VkImageUsageFlags usage) {
+Image Gpu::image(uint32_t w, uint32_t h, VkFormat f, VkImageUsageFlags usage, bool shared) {
     Image i;
     i.w = w; i.h = h; i.format = f;
     VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     ci.imageType = VK_IMAGE_TYPE_2D; ci.format = f; ci.extent = {w, h, 1};
     ci.mipLevels = ci.arrayLayers = 1; ci.samples = VK_SAMPLE_COUNT_1_BIT; ci.usage = usage;
+    const uint32_t both[2] = {family, show_family};
+    if (shared && family != show_family) { ci.sharingMode = VK_SHARING_MODE_CONCURRENT; ci.queueFamilyIndexCount = 2; ci.pQueueFamilyIndices = both; }
     NRV_CHECK(vkCreateImage(device, &ci, nullptr, &i.handle));
     VkMemoryRequirements r;
     vkGetImageMemoryRequirements(device, i.handle, &r);

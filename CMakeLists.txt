@@ -29,12 +29,22 @@ foreach(s prep half motion dense spatial down compose place change)
   list(APPEND SPV ${GEN}/${s}_spv.h)
 endforeach()
 
-add_library(nrv_core STATIC src/core/vk.cpp src/core/fsr4.cpp src/core/pipeline.cpp ${SPV})
-target_include_directories(nrv_core PUBLIC src/core ${AMDNR_DIR}/include PRIVATE ${GEN})
+add_library(nrv_core STATIC src/core/vk.cpp src/core/fsr4.cpp src/core/pipeline.cpp src/core/framegen.cpp ${SPV})
+target_include_directories(nrv_core PUBLIC src/core src/layer ${AMDNR_DIR}/include PRIVATE ${GEN})
 target_link_libraries(nrv_core PUBLIC Vulkan::Vulkan Threads::Threads ${CMAKE_BINARY_DIR}/libamdnr_vk.so.0 ${CMAKE_DL_LIBS})
+
+# Our layer below lsfg-vk: hands its frames to the engine
+add_library(nrv-catch SHARED src/layer/catch.cpp)
+set_target_properties(nrv-catch PROPERTIES CXX_VISIBILITY_PRESET hidden)
+target_link_options(nrv-catch PRIVATE -Wl,-z,nodelete)
+configure_file(src/layer/nrv-catch.json ${CMAKE_BINARY_DIR}/layer/nrv-catch.json COPYONLY)
+set_target_properties(nrv-catch PROPERTIES LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/layer)
+add_dependencies(nrv_core nrv-catch)
 
 add_executable(nrv-bench tests/bench.cpp)
 target_link_libraries(nrv-bench PRIVATE nrv_core)
+add_executable(fg_bench tests/fg_bench.cpp)
+target_link_libraries(fg_bench PRIVATE nrv_core)
 
 # The engine: window capture, processing, overlay
 find_package(PkgConfig REQUIRED)
@@ -71,6 +81,9 @@ add_executable(hold_try tests/hold_try.cpp src/engine/audio.cpp)
 target_include_directories(hold_try PRIVATE src/engine)
 target_link_libraries(hold_try PRIVATE PkgConfig::PW)
 add_test(NAME delay COMMAND delay_test)
+add_executable(pacer_test tests/pacer_test.cpp)
+target_include_directories(pacer_test PRIVATE src/engine)
+add_test(NAME pacer COMMAND pacer_test)
 
 # operates every control of the settings window
 add_executable(gui_test tests/gui_test.cpp src/gui/controller.cpp src/gui/controller.hpp icons/icons.qrc)

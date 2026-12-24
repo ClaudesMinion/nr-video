@@ -1,7 +1,7 @@
 #include <filesystem>
 // nr-video-engine: captures one full-screen window, enhances it, shows it on top. Driven by lines on standard input:
 //   set <name> <value>      upscaler fsr4|spatial|off, super 1..2 or auto, video <rows> (0: as shown), sharpness, nr 0|1, quality 1..5,
-//                           strength, steady 0|1, compare 0..1
+//                           strength, steady 0|1, compare 0..1, frames 1|2|3 (times the video's own; more than 1 needs --frames at the start)
 //   show <window uuid> <output name>     hide     quit     shot <file.ppm>
 //   place <x> <y> <w> <h>                where the window is on its output, desktop units
 //   cuts <x> <y> <w> <h> ...             what lies on top of it, the same units; none: nothing
@@ -17,7 +17,9 @@
 #include "capture.hpp"
 #include "finder.hpp"
 #include "overlay.hpp"
+#include "pacer.hpp"
 #include "pipeline.hpp"
+#include "presenter.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -40,6 +42,15 @@ struct Engine {
     std::unique_ptr<Overlay> overlay;
     std::unique_ptr<Pipeline> pipe;
     std::unique_ptr<Finder> finder;
+    std::unique_ptr<FrameGen> framegen;       // frames in between
+    std::unique_ptr<Presenter> presenter;
+    Pacer pacer;
+    bool may_generate = false;                // started with --frames
+    int times = 1, made = 0;
+    Clock::time_point last_due{};
+    std::vector<int> placed;                  // where the last picture went, and what lay on top
+    int repeats = 0;
+    int64_t seen_last = 0; double beat = 0, uneven = 0; int beats = 0;   // how evenly the frames really reached the screen
     WindowStream stream;
     std::unique_ptr<AudioHold> sound;
     double delay = -1, held = 0;   // ms: the picture's delay, smoothed, and what the sound was last told
@@ -56,7 +67,7 @@ struct Engine {
     std::vector<double> cuts;
     bool enlarged = false, paused = false, blank = true;
     uint32_t part_w = 0, part_h = 0;
-    std::string output, problem, shot;
+    std::string output, problem, shot, fg_problem;
     bool on = false, dirty = true;
     Clock::time_point last_frame{}, last_stats{};
     float interval = 1000.f / 30, cost = 0, worst = 0;
@@ -67,18 +78,33 @@ struct Engine {
 
     void begin() {
         wl.connect();
-        gpu.create(true);
+        std::string why = may_generate ? FrameGen::prepare("nr-video-engine") : "";
+        gpu.create(true, may_generate && why.empty());
         capture = std::make_unique<Capture>(gpu);
         overlay = std::make_unique<Overlay>(gpu, wl);
         const std::string home = std::getenv("HOME");
         pipe = std::make_unique<Pipeline>(gpu, home + "/.local/share/amdnr/weights/310.9.16", home + "/.local/share/amdnr/root", Fsr4::find());
         finder = std::make_unique<Finder>(gpu);
+        if (may_generate && why.empty()) {
+            framegen = std::make_unique<FrameGen>(gpu);
+            why = framegen->problem();
+            if (why.empty()) presenter = std::make_unique<Presenter>(*overlay); else framegen.reset();
+        }
+        fg_problem = why;
         capture->on_error = [this](const std::string& e) { say("error " + e); hide(); };
         stream.created = [this](uint32_t node) { capture->start(node); };
         stream.ended = [this](std::string e) { if (!e.empty()) say("error KWin: " + e); hide(); };
         say("ready");
     }
+    // Nothing more comes from the other thread. again: the next picture has nothing to do with the last.
+    void still(bool again) {
+        if (!presenter) return;
+        presenter->flush();
+        last_due = {};
+        if (again) { framegen->restart(); pacer.reset(); }
+    }
     void hide() {
+        still(true);
         capture->stop();
         stream.close();
         overlay->hide();
@@ -98,8 +124,8 @@ struct Engine {
     void show(const std::string& uuid, const std::string& out) {
         if (stream.handle) hide();
         output = out;
-        pipe->restart(); finder->reset();
-        last_frame = {}; shown = seen = late = steady = 0; worst = 0; interval = 1000.f / 30;
+        pipe->restart(); finder->reset(); still(true);
+        last_frame = {}; shown = seen = late = steady = made = 0; worst = 0; interval = 1000.f / 30;
         if (auto_super) set.super = super_wanted;
         set.nr_spread = 1; warm = 0; waiting = false; part_w = part_h = 0;
         dirty = true;
@@ -129,7 +155,7 @@ struct Engine {
         else if (last_frame != Clock::time_point{}) {
             const float ms = std::chrono::duration<float, std::milli>(t0 - last_frame).count();
             if (ms < 100) interval += (ms - interval) * 0.05f;
-            else if (ms > 1000) pipe->restart();
+            else if (ms > 1000) { pipe->restart(); still(false); pacer.reset(); }
         }
         if (!again) { last_frame = t0; ++seen; }
         if (!overlay->exists()) { overlay->show(wl.output(output)); wl_display_roundtrip(wl.display); wl_display_roundtrip(wl.display); }
@@ -158,6 +184,7 @@ struct Engine {
         if (waiting && t0 < settled) return;   // the picture is kept for when it is time
         waiting = false;
         if (dirty) {
+            still(false);
             Settings s = set;
             // How far the player stretched the video: from its own size if known, else as if 16:9 with the chosen number of rows.
             const double vh = own_h > 0 ? own_h : video_rows, vw = own_w > 0 ? own_w : video_rows * 16.0 / 9.0;
@@ -182,14 +209,20 @@ struct Engine {
         std::vector<Overlay::Box> holes;
         for (size_t i = 0; i + 3 < cuts.size(); i += 4)
             holes.push_back({int(std::floor(cuts[i] * k)), int(std::floor(cuts[i + 1] * k)), int(std::ceil((cuts[i] + cuts[i + 2]) * k)), int(std::ceil((cuts[i + 1] + cuts[i + 3]) * k))});
-        if (const int64_t meant = capture->meant(); meant > 0 && !again) overlay->on_screen = [this, meant](int64_t seen) { measured(double(seen - meant) * 1e-6); };
-        if (overlay->present(&out, wx + int(r.x), wy + int(r.y), {wx, wy, wx + int(w), wy + int(h)}, holes)) ++shown;
+        const int64_t meant = again ? 0 : capture->meant();
+        Overlay::Seen seen_at;
+        if (meant > 0) seen_at = [this, meant](int64_t at) { measured(double(at - meant) * 1e-6); };
+        const int x = wx + int(r.x), y = wy + int(r.y);
+        const Overlay::Box clip{wx, wy, wx + int(w), wy + int(h)};
+        if (!generate(out, meant, t0, x, y, clip, holes, seen_at)) { still(false); if (overlay->present(&out, x, y, clip, holes, seen_at)) ++shown; }
         blank = false;
         if (!shot.empty()) { save(out); shot.clear(); }
         const float ms = std::chrono::duration<float, std::milli>(Clock::now() - t0).count();
         if (++warm > 3) { cost += (ms - cost) * 0.1f; worst = std::max(worst, ms); late += ms > interval; } else cost = ms;
         if (!on) { on = true; say("state on"); }
-        if (pipe->problem() != problem) { problem = pipe->problem(); say("problem " + problem); }
+        std::string p = pipe->problem();
+        if (times > 1 && !fg_problem.empty()) p += (p.empty() ? "" : ". ") + fg_problem;
+        if (p != problem) { problem = p; say("problem " + problem); }
         pace();
         if (warm > 3 && t0 - last_stats > std::chrono::seconds(1)) {
             last_stats = t0;
@@ -200,12 +233,45 @@ struct Engine {
             o.precision(1); o << std::fixed;
             o << "stats fps=" << 1000.f / interval << " total=" << cost << " worst=" << worst << " prepare=" << t.prepare << " upscale=" << t.upscale << " nr=" << t.nr
               << " source=" << sw << "x" << sh << " super=" << bw << "x" << bh << " video=" << ow << "x" << oh << "+" << int(r.x) << "+" << int(r.y) << " captured=" << w << "x" << h
-              << " spread=" << set.nr_spread << " enlarged=" << enlarged << " seen=" << seen << " shown=" << shown << " late=" << late << " delay=" << delay << " sound=" << (sound ? sound->now() * 1000 : 0) << " held=" << (sound ? sound->streams() : 0);
+              << " spread=" << set.nr_spread << " enlarged=" << enlarged << " seen=" << seen << " shown=" << shown << " made=" << made << " times=" << (presenter && fg_problem.empty() ? times : 1) << " between=" << (times > 1 && framegen ? framegen->ms() : 0.f) << " beat=" << (beats ? beat / beats : 0) << " uneven=" << (beats ? uneven / beats : 0) << " lag=" << pacer.lag() << " put=" << (presenter ? presenter->shown() : 0) << " late=" << late << " delay=" << delay << " sound=" << (sound ? sound->now() * 1000 : 0) << " held=" << (sound ? sound->streams() : 0);
             say(o.str());
-            worst = 0;
+            worst = 0; beat = uneven = 0; beats = 0;
         }
     }
+    void reached(int64_t at) {
+        const double gap = double(at - seen_last) * 1e-6;
+        if (seen_last && gap > 0 && gap < 100) { beat += gap; uneven += std::abs(gap - pacer.period() / times); ++beats; }
+        seen_last = at;
+    }
+    // The picture with frames in between, each at its time. False: show the picture alone, now.
+    bool generate(Image& out, int64_t meant, Clock::time_point came, int x, int y, Overlay::Box clip, const std::vector<Overlay::Box>& holes, const Overlay::Seen& seen_at) {
+        if (!presenter || times < 2 || warm < 3) return false;
+        if (const std::string e = presenter->error(); !e.empty()) throw std::runtime_error(e);
+        // The page around the video changed, not the video: a repeated picture is no step of the motion. What is shown already stays, or comes.
+        std::vector<int> at{x, y, clip.x0, clip.y0, clip.x1, clip.y1};
+        for (const auto& b : holes) at.insert(at.end(), {b.x0, b.y0, b.x1, b.y1});
+        const bool moved = at != placed;
+        placed = std::move(at);
+        repeats = pipe->timing().still && last_due != Clock::time_point{} ? repeats + 1 : 0;
+        if (repeats) return !moved && repeats % 8;   // now and then all the same: a very slow fade looks like a repeat too
+        const auto got = framegen->make(out, times);
+        if (!framegen->problem().empty()) { fg_problem = framegen->problem(); return false; }
+        if (got.empty()) return false;
+        const auto ms = [](Clock::time_point t) { return std::chrono::duration<double, std::milli>(t.time_since_epoch()).count(); };
+        auto due = pacer.next(meant > 0 ? double(meant) * 1e-6 : ms(came), ms(Clock::now()), times);
+        if (pipe->timing().cut || int(got.size()) != times) due = {due.back()};   // nothing lies between two scenes
+        const size_t skip = got.size() - std::min(got.size(), due.size());
+        for (size_t k = 0; k < skip; ++k) got[k]->busy = false;
+        for (size_t k = skip; k < got.size(); ++k) {
+            const auto t = std::max(last_due, Clock::time_point(std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double, std::milli>(due[k - skip]))));
+            presenter->add({t, got[k], x, y, clip, holes, [this, last = k + 1 == got.size() ? seen_at : nullptr](int64_t at) { reached(at); if (last) last(at); }});
+            last_due = t;
+        }
+        ++shown; made += int(got.size() - skip) - 1;
+        return true;
+    }
     void clear() {
+        still(true);
         if (!blank && overlay->ready()) overlay->present(nullptr, 0, 0, {0, 0, 0, 0}, {});
         blank = true;
     }
@@ -260,7 +326,8 @@ struct Engine {
         }
         else if (c == "set") {
             dirty = true;
-            if (a == "upscaler") set.upscaler = b == "fsr4" ? Upscaler::Fsr4 : b == "spatial" ? Upscaler::Spatial : Upscaler::Off;
+            if (a == "frames") { const int n = std::clamp(std::atoi(b.c_str()), 1, 3); if (n != times) { still(true); times = n; steady = 0; } }
+            else if (a == "upscaler") set.upscaler = b == "fsr4" ? Upscaler::Fsr4 : b == "spatial" ? Upscaler::Spatial : Upscaler::Off;
             else if (a == "super") { auto_super = b == "auto"; super_wanted = auto_super ? 1.5f : num(1, 2); set.super = super_wanted; set.nr_spread = 1; steady = 0; }
             else if (a == "video") video_rows = std::max(0, std::atoi(b.c_str()));
             else if (a == "sharpness") set.sharpness = num(0, 1);
@@ -299,7 +366,7 @@ struct Engine {
     }
 };
 
-int main() {
+int main(int argc, char** argv) {
     {   // the FSR library writes its log into the current folder: give it one of ours
         const char *c = std::getenv("XDG_CACHE_HOME"), *h = std::getenv("HOME");
         const std::filesystem::path dir = (c && *c ? std::filesystem::path(c) : std::filesystem::path(h ? h : "/tmp") / ".cache") / "nr-video";
@@ -311,10 +378,13 @@ int main() {
     int result = 0;
     {
         Engine e;
+        for (int i = 1; i < argc; ++i) if (std::string(argv[i]) == "--frames") e.may_generate = true;
         try { e.begin(); e.loop(); }
         catch (const std::exception& x) { say(std::string("error ") + x.what()); result = 1; }
         // in this order: each needs the ones after it
+        e.presenter.reset();
         if (e.gpu.device) vkQueueWaitIdle(e.gpu.queue);
+        e.framegen.reset();
         e.sound.reset(); e.capture.reset(); e.stream.close(); e.overlay.reset(); e.finder.reset(); e.pipe.reset();
         e.gpu.destroy();
     }

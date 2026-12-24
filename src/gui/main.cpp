@@ -115,6 +115,10 @@ public:
         connect(nr, &QAbstractButton::toggled, this, &Window::dim);
         dim();
 
+        section("FRAME GENERATION");
+        row("LSFG", pills("frames", {{"Off", 1}, {"2×", 2}, {"3×", 3}}),
+            "Lossless Scaling makes frames in between: 30 a second become 60 or 90.\nThe picture comes a little later for it; the sound is held back to match.\nNeeds Lossless Scaling from Steam and lsfg-vk 2.");
+
         section("PLAYBACK");
         row("Sound in step", toggle("sound"), "Holds the sound back by the picture's delay.\nMeasured all the time and adjusted over four seconds.\nIn a browser it applies to the sound of all its tabs.");
         row("Compare", slider("compare"), "Left of the line: the player's own picture.");

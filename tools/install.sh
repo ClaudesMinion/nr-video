@@ -9,16 +9,18 @@ HOSTS=("$HOME/.config/google-chrome" "$HOME/.config/chromium" "$HOME/.config/Bra
 if [ "${1:-}" = --remove ]; then
     rm -f -- "${APPS:?}/nr-video.desktop" "${APPS:?}/nr-video-engine.desktop" "${ICONS:?}/nr-video.svg" "${HOME:?}/.local/bin/nr-video"
     for h in "${HOSTS[@]}"; do rm -f -- "${h:?}/NativeMessagingHosts/org.nrvideo.host.json"; done
-    for f in nr-video nr-video-engine nr-video-host libamdnr_vk.so.0 extension/manifest.json extension/background.js extension/content.js; do rm -f -- "${DIR:?}/${f:?}"; done
-    rmdir "$DIR/extension" "$DIR" 2>/dev/null || true
+    for f in nr-video nr-video-engine nr-video-host libamdnr_vk.so.0 layer/libnrv-catch.so layer/nrv-catch.json extension/manifest.json extension/background.js extension/content.js; do rm -f -- "${DIR:?}/${f:?}"; done
+    rmdir "$DIR/layer" "$DIR/extension" "$DIR" 2>/dev/null || true
     kbuildsycoca6 >/dev/null 2>&1 || true
     echo "NR Video is removed. Take the helper out of the browser on its extensions page."
     exit
 fi
 cmake -S "$SRC" -B "$SRC/build" -G Ninja >/dev/null
 ninja -C "$SRC/build" nr-video nr-video-engine nr-video-host
-mkdir -p "$DIR/extension" "$APPS" "$ICONS" "$HOME/.local/bin"
+mkdir -p "$DIR/extension" "$DIR/layer" "$APPS" "$ICONS" "$HOME/.local/bin"
 for f in nr-video nr-video-engine nr-video-host libamdnr_vk.so.0; do install -m755 "$SRC/build/$f" "$DIR/$f"; done
+install -m755 "$SRC/build/layer/libnrv-catch.so" "$DIR/layer/"
+install -m644 "$SRC/build/layer/nrv-catch.json" "$DIR/layer/"
 install -m644 "$SRC"/extension/* "$DIR/extension/"
 install -m644 "$SRC/icons/nr-video.svg" "$ICONS/"
 ln -sf "$DIR/nr-video" "$HOME/.local/bin/nr-video"

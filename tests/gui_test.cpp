@@ -46,6 +46,7 @@ int main(int argc, char** argv) {
     pills("Method", "upscaler", {"fsr4", "spatial", "off"});
     pills("Super resolution", "super", {"auto", "1", "1.25", "1.5", "2"});
     pills("Assumed size", "video", {"480", "720", "1080", "1440", "2160"});
+    pills("LSFG", "frames", {"1", "2", "3"});
     pills("Quality", "quality", {"5", "4", "3", "2", "1"});
     flip("Neural rendering", "nr"); flip("Steady lighting", "steady"); flip("Sound in step", "sound");
     slide("Sharpening", "sharpness"); slide("Strength", "strength"); slide("Compare", "compare");

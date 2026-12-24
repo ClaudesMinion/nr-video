@@ -98,7 +98,7 @@ void Pipeline::build(uint32_t sw, uint32_t sh, uint32_t ow, uint32_t oh, uint32_
     depth_ = gpu_.image(sw, sh, VK_FORMAT_D32_SFLOAT, VK_IMAGE_USAGE_SAMPLED_BIT | copy);
     exposure_ = gpu_.image(1, 1, VK_FORMAT_R32_SFLOAT, rw | copy);
     big_ = gpu_.image(bw, bh, VK_FORMAT_R16G16B16A16_SFLOAT, rw | copy);
-    shown_ = gpu_.image(ow, oh, VK_FORMAT_A2B10G10R10_UNORM_PACK32, rw | copy);
+    shown_ = gpu_.image(ow, oh, VK_FORMAT_A2B10G10R10_UNORM_PACK32, rw | copy, true);
     auto cmd = begin(0);
     if (bw != ow || bh != oh) {
         half_way_ = gpu_.image(ow, bh, VK_FORMAT_R16G16B16A16_SFLOAT, rw);
