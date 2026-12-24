@@ -10,29 +10,23 @@ namespace nrv {
 
 class Pacer {
 public:
-    void reset() { gaps_.clear(); last_ = phase_ = 0; lag_ = -1; needs_.clear(); }
+    void reset() { last_ = phase_ = 0; run_ = 0; lag_ = -1; needs_.clear(); }
     double period() const { return period_; }
     double lag() const { return lag_; }
-    // A new picture, in ms on any one clock: when the player meant it to be seen, when it and its in-between frames were ready.
+    // A new picture, in ms on any one clock: when the player meant it to be seen, when it and its in-between frames were ready; and
+    // the video's own time per picture. early: how much sooner than asked for a frame may be shown.
     // Gives the time of each frame, the picture itself last. Only one time: the picture stands alone, show it without the others.
-    std::vector<double> next(double meant, double ready, int times) {
+    std::vector<double> next(double meant, double ready, int times, double period, double early = 0) {
         const double gap = meant - last_;
         const bool fresh = last_ == 0 || gap > 250 || gap <= 0;
-        last_ = meant;
-        if (fresh) { gaps_.clear(); phase_ = meant; return {ready}; }
-        gaps_.push_back(gap);
-        if (gaps_.size() > 24) gaps_.erase(gaps_.begin());
-        std::vector<double> s = gaps_;
-        std::nth_element(s.begin(), s.begin() + long(s.size() / 2), s.end());
-        const double middle = s[s.size() / 2];
-        double sum = 0; int n = 0;
-        for (double g : gaps_) if (g < middle * 1.5 && g > middle * 0.5) { sum += g; ++n; }
-        period_ = sum / n;
+        last_ = meant; period_ = period;
+        if (fresh) { run_ = 0; phase_ = meant; return {ready}; }
         phase_ += period_ * std::max(1.0, std::round(gap / period_));   // pictures left out, or repeated ones, take their time too
         const double off = meant - phase_;
-        phase_ = std::abs(off) > period_ * 0.6 ? meant : phase_ + off * 0.15;
+        ++run_;
+        phase_ = std::abs(off) > period_ * 0.6 ? meant : phase_ + off * std::max(0.05, 1.0 / (run_ + 1));   // the mean at first, then a slow follow
         // the first of them must be ready when its time comes
-        const double need = ready - phase_ + period_ * (times - 1) / times + 1.0;
+        const double need = ready - phase_ + period_ * (times - 1) / times + 1.0 + early;
         needs_.push_back(need);
         if (needs_.size() > 64) needs_.erase(needs_.begin());
         std::vector<double> n64 = needs_;   // the few worst of them do not count: one late picture is no reason to hold all others back
@@ -47,7 +41,8 @@ public:
         return t;
     }
 private:
-    std::vector<double> gaps_, needs_;
+    std::vector<double> needs_;
+    int run_ = 0;
     double last_ = 0, phase_ = 0, period_ = 1000.0 / 30, lag_ = -1;
 };
 

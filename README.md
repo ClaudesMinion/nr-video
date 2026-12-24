@@ -6,7 +6,8 @@ in a window, in the middle of a web page, or full screen. Games are never touche
 
 ## What happens to a frame
 
-1. KWin hands over the player's window (no screen recording of anything else).
+1. KWin hands over the player's window (no screen recording of anything else). A browser may give the same picture on every refresh of the
+   screen: only new ones are worked on, and the video's own rate is read from them (24, 25, 30, 50, 60 and their 23.976 kind).
 2. The video's part of it is brought back to the video's own size.
 3. FSR 4 enlarges it beyond the size it is shown at (1.5x by default), and it is scaled down again: super resolution.
 4. One pass of [Everlit](https://github.com/ClaudesMinion/Everlit) (`libamdnr_vk`).
@@ -19,7 +20,8 @@ A video that is already as large as its place on the screen goes through the sam
 `~/.config/lsfg-vk/conf.toml` is only read. lsfg-vk is made for games: it would work on the whole sheet over the screen and show its frames right
 behind each other. So the video alone is shown to it on a surface that is no screen, a small Vulkan layer of ours below it (`src/layer`) collects the
 frames, and the engine shows each at its time, evenly spread. Nothing is made up across a scene cut. The picture comes later by half (2x) or two thirds (3x)
-of a video frame plus the time to work on it, and the sound follows. More frames than the screen can show are left out: 60 fps at 3x is 180.
+of a video frame plus the time to work on it, and the sound follows. Each frame is aimed at one refresh of the screen. More frames than the screen
+can show are not made: 60 fps at 3x would be 180, so on 165 Hz it runs at 2x, and the window says so.
 
 **Sound.** The picture comes out a little later than the player meant it to. That delay is measured on every frame, and the player's sound is held
 back by the same amount. It moves there over four seconds, so the change is not heard. Nothing to set; "Sound in step" turns it off.
@@ -81,7 +83,7 @@ LSFG adds 2 to 5 ms per video frame at 2560x1600, about 1 ms in a page. Frames l
 
 ## Tests
 
-`ctest --test-dir build` checks the sound delay, the timing of LSFG's frames and every control of the window. `build/fg_bench` scores LSFG on a file. `build/nrv-bench` measures picture and time on a file. `build/hold_try <pid> <ms> <seconds>` holds one program's sound.
+`ctest --test-dir build` checks the sound delay, the reading of the video's rate, the timing of LSFG's frames and every control of the window. `build/fg_bench` scores LSFG on a file. `build/nrv-bench` measures picture and time on a file. `build/hold_try <pid> <ms> <seconds>` holds one program's sound.
 
 ## Built on
 

@@ -1,18 +1,20 @@
 // The timing of frames in between: videos of several rates on a 165 Hz screen, with processing that takes a varying time.
 #include "pacer.hpp"
+#include "rate.hpp"
 #include <cstdio>
 #include <random>
 int main() {
     int bad = 0;
     std::mt19937 rnd(7);
     for (double fps : {23.976, 25.0, 29.97, 50.0, 59.94}) for (int times : {2, 3}) {
-        nrv::Pacer p;
+        nrv::Pacer p; nrv::Rate rate;
         const double gap = 1000 / fps, grid = 1000 / 165.0, even = gap / times;
         std::uniform_real_distribution<double> work(gap * 0.35, gap * 0.6);
         double before = 0, worst = 0, sum = 0; int n = 0, late = 0, order = 0;
         for (int k = 0; k < 900; ++k) {
             const double meant = std::ceil((1000 + k * gap) / grid) * grid, ready = meant + work(rnd) + (k % 97 == 96 ? gap * 0.3 : 0);   // now and then a slow one
-            const auto t = p.next(meant, ready, times);
+            rate.picture(meant);
+            const auto t = p.next(meant, ready, times, rate.interval());
             for (double x : t) {
                 if (k > 60) {
                     if (x <= before) ++order;
@@ -28,11 +30,65 @@ int main() {
     }
     // a pause and a jump start afresh, a left-out picture keeps the beat
     nrv::Pacer p; double t = 1000;
-    const auto after = [&](double gap) { t += gap; return p.next(t, t + 15, 2); };
+    const auto after = [&](double gap) { t += gap; return p.next(t, t + 15, 2, 40); };
     std::vector<double> r;
     for (int k = 0; k < 60; ++k) r = after(40);
     const double last = r.back(); r = after(80);
     if (r.size() != 2 || std::abs(r[1] - last - 80) > 1 || std::abs(r[1] - r[0] - 20) > 0.5) { ++bad; std::printf("WRONG: a left-out picture\n"); }
     if (after(5000).size() != 1) { ++bad; std::printf("WRONG: after a pause\n"); }
+    // A browser on 165 Hz: a picture on every refresh, new only when the video has one. The rate exactly, the frames even.
+    for (double fps : {24.0, 25.0, 30.0, 50.0, 60.0}) for (int times : {2, 3}) {
+        nrv::Pacer q; nrv::Rate rate;
+        const double tick = 1000 / 165.0; const int n = nrv::fitting(times, fps, 165);
+        double before = 0, worst = 0; int shown = -1, pictures = 0; bool exact = true;
+        for (int k = 0; k < 165 * 20; ++k) {
+            const double now = 1000 + k * tick;
+            const int which = int((now - 1000) * fps / 1000 + 1e-6);
+            if (which == shown) continue;   // the same picture again
+            shown = which; rate.picture(now); ++pictures;
+            const auto t = q.next(now, now + 8, n, rate.interval());
+            if (pictures > 14 && std::abs(rate.fps() - fps) > 0.001) exact = false;
+            for (double x : t) { if (pictures > 90) worst = std::max(worst, std::abs(x - before - 1000 / fps / n)); before = x; }
+        }
+        const bool ok = exact && worst < 0.5;
+        std::printf("165 arrivals, %.0f new, %dx (%dx fits): read as %.3f, frames off by %.2f ms at worst %s\n", fps, times, n, rate.fps(), worst, ok ? "" : "WRONG");
+        bad += !ok;
+    }
+    // Which rate a run of gaps is taken for
+    const auto read = [&](double lo, double hi, double want, int n = 200) {
+        nrv::Rate r; double t = 1000; std::uniform_real_distribution<double> g(lo, hi);
+        for (int k = 0; k < n; ++k) r.picture(t += g(rnd));
+        if (std::abs(r.interval() - want) > 0.02) { ++bad; std::printf("WRONG: gaps of %.2f to %.2f ms read as %.3f ms, not %.3f\n", lo, hi, r.interval(), want); }
+    };
+    read(33.2, 33.5, 1000 / 30.0); read(41.5, 41.9, 1000 / 24.0); read(37, 37, 37); read(16.5, 16.8, 1000 / 60.0);
+    read(1001 / 24.0, 1001 / 24.0, 1001 / 24.0, 1500); read(1001 / 30.0, 1001 / 30.0, 1001 / 30.0, 1500); read(1000 / 30.0, 1000 / 30.0, 1000 / 30.0, 1500);
+    {   // another video: not before twelve pictures agree, and a few odd gaps change nothing
+        nrv::Rate r; double t2 = 1000;
+        for (int k = 0; k < 60; ++k) r.picture(t2 += 1000 / 24.0);
+        for (int k = 0; k < 6; ++k) { r.picture(t2 += 1000 / 30.0); if (std::abs(r.fps() - 24) > 0.01) { ++bad; std::printf("WRONG: the rate changed too soon\n"); break; } }
+        for (int k = 0; k < 60; ++k) r.picture(t2 += 1000 / 30.0);
+        if (std::abs(r.fps() - 30) > 0.01) { ++bad; std::printf("WRONG: the new rate was not taken\n"); }
+        r.picture(t2 += 3000); r.picture(t2 += 1000 / 30.0);
+        if (std::abs(r.fps() - 30) > 0.01) { ++bad; std::printf("WRONG: a pause changed the rate\n"); }
+    }
+    // Aimed at the screen's refreshes: each frame at one of its own
+    const double tick = 1000 / 165.0; nrv::Ticks ticks; ticks.seen(500, tick, 498);
+    for (int k = 0; k < 100; ++k) { const double at = ticks.aim(1000 + k * 16.67) + ticks.lead(), n = (at - 500) / tick; if (std::abs(n - std::round(n)) > 1e-6 || std::abs(at - 1000 - k * 16.67) > tick / 2 + 1e-6) { ++bad; std::printf("WRONG: aimed beside a refresh\n"); break; } }
+    // A desktop that starts to draw about 3 ms before the refresh, now a little sooner, now later: the lead moves clear of that
+    for (double draws : {2.2, 3.1, 4.4}) {
+        nrv::Ticks k; std::normal_distribution<double> wobble(0, 0.35); double at = 1000, due = 998; int off = 0;
+        k.seen(at, tick, due);
+        for (int n = 0; n < 3000; ++n) {
+            due = k.aim(at + 16.67);
+            const double target = due + k.lead();
+            at = target - due > draws + wobble(rnd) ? target : target + tick;
+            if (n >= 2000) off += at != target;
+            k.seen(at, tick, due);
+        }
+        off = std::min(off, 1000 - off);
+        std::printf("drawing starts %.1f ms ahead: lead %.0f ms, %d of 1000 beside the rest %s\n", draws, k.lead(), off, off < 40 ? "" : "WRONG");
+        bad += off >= 40;
+    }
+    if (nrv::fitting(3, 60, 165) != 2 || nrv::fitting(3, 50, 165) != 3 || nrv::fitting(2, 30, 60) != 2 || nrv::fitting(3, 30, 60) != 2 || nrv::fitting(2, 60, 60) != 1) { ++bad; std::printf("WRONG: how many frames fit\n"); }
     return bad ? 1 : 0;
 }

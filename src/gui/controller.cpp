@@ -137,8 +137,9 @@ void Controller::line(const QString& l) {
         else path = size + ", NR only";
         const int times = std::max(1, v["times"].toInt());
         const QString fps = QString::number(qRound(v["fps"].toDouble())) + (times > 1 ? " → " + QString::number(qRound(v["fps"].toDouble() * times)) : QString());
+        const QString less = v["asked"].toInt() > times && problem_.isEmpty() ? QString("  ·  %1× is more than %2 Hz shows").arg(v["asked"], QString::number(qRound(v["hz"].toDouble()))) : QString();
         if (!problem_.isEmpty()) path = problem_;
-        say("Enhancing " + name_, path + "\n" + fps + " fps  ·  " + v["total"] + " ms" + (v["held"].toInt() ? "  ·  sound +" + QString::number(qRound(v["sound"].toDouble())) + " ms" : QString()));
+        say("Enhancing " + name_, path + "\n" + fps + " fps" + less + "  ·  " + v["total"] + " ms" + (v["held"].toInt() ? "  ·  sound +" + QString::number(qRound(v["sound"].toDouble())) + " ms" : QString()));
         choose();
     }
 }

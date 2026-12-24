@@ -18,7 +18,8 @@ struct Wayland {
     wp_viewporter* viewporter{};
     wp_presentation* presentation{};
     wp_fractional_scale_manager_v1* scales{};
-    std::map<uint32_t, std::pair<wl_output*, std::string>> outputs;
+    struct Output { wl_output* handle{}; std::string name; double hz{}; };
+    std::map<uint32_t, Output> outputs;
     void connect();
     wl_output* output(const std::string& name) const;   // null: let KWin choose
     ~Wayland();
@@ -45,8 +46,8 @@ public:
     void size(uint32_t& w, uint32_t& h) const;            // in real pixels
     // Shows the picture with its corner at x, y (real pixels), inside clip, with holes where cuts are. Null: an empty sheet.
     struct Box { int x0, y0, x1, y1; };
-    // seen: called on the engine's thread with the time it really reached the screen, monotonic ns.
-    using Seen = std::function<void(int64_t)>;
+    // seen: called on the engine's thread with the time it really reached the screen, monotonic ns, and the time between two refreshes, 0: varies.
+    using Seen = std::function<void(int64_t, uint32_t)>;
     bool present(Image* picture, int x, int y, Box clip, const std::vector<Box>& cuts, Seen seen = nullptr);
     double scale() const { return scale_ / 120.0; }
     // set by the listeners

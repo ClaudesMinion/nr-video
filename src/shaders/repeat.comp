@@ -1,0 +1,18 @@
+#version 460
+// How many 4x4 pixel cells of the video differ from its last new picture. This one is kept beside it, in case it is new itself.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform sampler2D src;
+layout(binding = 1, r16f) uniform readonly image2D last;
+layout(binding = 2, r16f) uniform writeonly image2D now;
+layout(binding = 3, std430) buffer S { uint changed; } s;
+layout(push_constant) uniform P { vec2 origin; float step_; } p;
+void main() {
+    ivec2 i = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(i, imageSize(now)))) return;
+    vec2 inv = 1.0 / vec2(textureSize(src, 0)), o = p.origin + vec2(i) * 4.0;
+    vec3 a = vec3(0);   // four blended reads: all sixteen pixels
+    for (int k = 0; k < 4; ++k) a += textureLod(src, (o + vec2(k & 1, k >> 1) * 2.0 + 1.0) * inv, 0).rgb;
+    float y = dot(a * 0.25, vec3(0.33, 0.45, 0.22));
+    if (abs(y - imageLoad(last, i).r) > p.step_) atomicAdd(s.changed, 1);
+    imageStore(now, i, vec4(y));
+}

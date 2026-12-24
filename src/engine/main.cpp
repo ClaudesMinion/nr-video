@@ -20,6 +20,8 @@
 #include "pacer.hpp"
 #include "pipeline.hpp"
 #include "presenter.hpp"
+#include "rate.hpp"
+#include "repeat.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -42,6 +44,13 @@ struct Engine {
     std::unique_ptr<Overlay> overlay;
     std::unique_ptr<Pipeline> pipe;
     std::unique_ptr<Finder> finder;
+    std::unique_ptr<RepeatCheck> check;
+    Rate rate;
+    Ticks ticks;                              // the screen's refreshes
+    double hz = 0;
+    Clock::time_point last_new{};             // when the video's last new picture came
+    bool resting = true;                      // nothing new for a while: what comes next starts afresh
+    Image* drawn = nullptr;                   // the last result
     std::unique_ptr<FrameGen> framegen;       // frames in between
     std::unique_ptr<Presenter> presenter;
     Pacer pacer;
@@ -49,8 +58,8 @@ struct Engine {
     int times = 1, made = 0;
     Clock::time_point last_due{};
     std::vector<int> placed;                  // where the last picture went, and what lay on top
-    int repeats = 0;
-    int64_t seen_last = 0; double beat = 0, uneven = 0; int beats = 0;   // how evenly the frames really reached the screen
+    int repeats = 0;                          // since the last stats
+    double seen_last = 0, due_last = 0, beat = 0, uneven = 0; int beats = 0;   // how evenly the frames really reached the screen
     WindowStream stream;
     std::unique_ptr<AudioHold> sound;
     double delay = -1, held = 0;   // ms: the picture's delay, smoothed, and what the sound was last told
@@ -70,7 +79,7 @@ struct Engine {
     std::string output, problem, shot, fg_problem;
     bool on = false, dirty = true;
     Clock::time_point last_frame{}, last_stats{};
-    float interval = 1000.f / 30, cost = 0, worst = 0;
+    float cost = 0, worst = 0;
     int warm = 0;            // frames since something was rebuilt: the time it took says nothing about the frames after it
     Clock::time_point settled{};   // when the video's new size counts as final
     bool waiting = false;
@@ -84,6 +93,7 @@ struct Engine {
         overlay = std::make_unique<Overlay>(gpu, wl);
         pipe = std::make_unique<Pipeline>(gpu, everlit_data() + "/weights/310.9.16", everlit_data() + "/root", Fsr4::find());
         finder = std::make_unique<Finder>(gpu);
+        check = std::make_unique<RepeatCheck>(gpu);
         if (may_generate && why.empty()) {
             framegen = std::make_unique<FrameGen>(gpu);
             why = framegen->problem();
@@ -99,7 +109,7 @@ struct Engine {
     void still(bool again) {
         if (!presenter) return;
         presenter->flush();
-        last_due = {};
+        last_due = {}; due_last = 0;
         if (again) { framegen->restart(); pacer.reset(); }
     }
     void hide() {
@@ -123,8 +133,8 @@ struct Engine {
     void show(const std::string& uuid, const std::string& out) {
         if (stream.handle) hide();
         output = out;
-        pipe->restart(); finder->reset(); still(true);
-        last_frame = {}; shown = seen = late = steady = made = 0; worst = 0; interval = 1000.f / 30;
+        pipe->restart(); finder->reset(); check->reset(); rate.reset(); ticks.forget(); hz = 0; still(true);
+        last_frame = last_new = {}; resting = true; repeats = 0; shown = seen = late = steady = made = 0; worst = 0;
         if (auto_super) set.super = super_wanted;
         set.nr_spread = 1; warm = 0; waiting = false; part_w = part_h = 0;
         dirty = true;
@@ -135,7 +145,7 @@ struct Engine {
     void pace() {
         if (!auto_super || ++steady < 45) return;
         steady = 0;
-        const float room = interval * 0.85f;
+        const float room = float(rate.interval()) * 0.85f;
         static const float steps[] = {1.0f, 1.25f, 1.5f};
         if (cost <= room) return;
         if (set.nr && set.nr_spread == 1) { set.nr_spread = 2; dirty = true; }   // hardly visible, and saves the most
@@ -150,14 +160,7 @@ struct Engine {
         if (!in) return;
         w = in->w; h = in->h;
         const auto t0 = Clock::now();
-        if (again) {}
-        else if (last_frame != Clock::time_point{}) {
-            const float ms = std::chrono::duration<float, std::milli>(t0 - last_frame).count();
-            if (ms < 100) interval += (ms - interval) * 0.05f;
-            else if (ms > 1000) { pipe->restart(); still(false); pacer.reset(); }
-        }
-        if (!again) { last_frame = t0; ++seen; }
-        if (!overlay->exists()) { overlay->show(wl.output(output)); wl_display_roundtrip(wl.display); wl_display_roundtrip(wl.display); }
+        if (!overlay->exists()) { overlay->show(wl.output(output)); wl_display_roundtrip(wl.display); wl_display_roundtrip(wl.display); for (auto& [id, o] : wl.outputs) if (o.name == output) hz = o.hz; }
         if (!overlay->ready()) { capture->release(); return; }
         // The video's rectangle in the window, whole pixels.
         Rect r{0, 0, float(w), float(h)};
@@ -181,7 +184,38 @@ struct Engine {
             waiting = true; settled = t0 + std::chrono::milliseconds(first ? 0 : 250);
         }
         if (waiting && t0 < settled) return;   // the picture is kept for when it is time
+        const double k = overlay->scale();
+        const int wx = int(std::lround(px * k)), wy = int(std::lround(py * k)), x = wx + int(r.x), y = wy + int(r.y);
+        const Overlay::Box clip{wx, wy, wx + int(w), wy + int(h)};
+        std::vector<Overlay::Box> holes;
+        for (size_t i = 0; i + 3 < cuts.size(); i += 4)
+            holes.push_back({int(std::floor(cuts[i] * k)), int(std::floor(cuts[i + 1] * k)), int(std::ceil((cuts[i] + cuts[i + 2]) * k)), int(std::ceil((cuts[i + 1] + cuts[i + 3]) * k))});
+        std::vector<int> at{x, y, clip.x0, clip.y0, clip.x1, clip.y1};
+        for (const auto& b : holes) at.insert(at.end(), {b.x0, b.y0, b.x1, b.y1});
+        const bool moved = at != placed;
+        placed = std::move(at);
+        const int64_t meant = again ? 0 : capture->meant();
+        // The same picture of the video again: nothing to work on. Only what lies around it may have changed.
+        if (const bool fresh = check->fresh(*in, r); !again && !fresh) {
+            ++repeats;
+            if (!waiting && !blank && drawn && !(dirty && t0 - last_new > std::chrono::milliseconds(250))) {
+                capture->release();
+                if (moved) { still(false); overlay->present(drawn, x, y, clip, holes); }
+                return;
+            }
+            again = true;   // worked on all the same: something else than the video is new
+        }
         waiting = false;
+        if (!again) {
+            const double before = rate.interval();
+            if (last_frame != Clock::time_point{} && t0 - last_frame > std::chrono::seconds(1)) pipe->restart();
+            last_frame = last_new = t0; resting = false; ++seen;
+            rate.picture(meant > 0 ? double(meant) * 1e-6 : since(t0));
+            if (rate.interval() > before * 1.1 && auto_super && (set.super != super_wanted || set.nr_spread != 1)) {   // more time than was thought
+                set.super = super_wanted; set.nr_spread = 1; steady = 0; dirty = true;
+            }
+        }
+        const float interval = float(rate.interval());
         if (dirty) {
             still(false);
             Settings s = set;
@@ -202,18 +236,11 @@ struct Engine {
             dirty = false; warm = 0;
         }
         Image& out = pipe->run(*in, r, ow, oh, interval);
+        drawn = &out;
         capture->release();
-        const double k = overlay->scale();
-        const int wx = int(std::lround(px * k)), wy = int(std::lround(py * k));
-        std::vector<Overlay::Box> holes;
-        for (size_t i = 0; i + 3 < cuts.size(); i += 4)
-            holes.push_back({int(std::floor(cuts[i] * k)), int(std::floor(cuts[i + 1] * k)), int(std::ceil((cuts[i] + cuts[i + 2]) * k)), int(std::ceil((cuts[i + 1] + cuts[i + 3]) * k))});
-        const int64_t meant = again ? 0 : capture->meant();
         Overlay::Seen seen_at;
-        if (meant > 0) seen_at = [this, meant](int64_t at) { measured(double(at - meant) * 1e-6); };
-        const int x = wx + int(r.x), y = wy + int(r.y);
-        const Overlay::Box clip{wx, wy, wx + int(w), wy + int(h)};
-        if (!generate(out, meant, t0, x, y, clip, holes, seen_at)) { still(false); if (overlay->present(&out, x, y, clip, holes, seen_at)) ++shown; }
+        if (!again && meant > 0) seen_at = [this, meant](int64_t at, uint32_t) { measured(double(at - meant) * 1e-6); };
+        if (again || !generate(out, meant, t0, x, y, clip, holes, seen_at)) { still(false); if (overlay->present(&out, x, y, clip, holes, seen_at)) ++shown; }
         blank = false;
         if (!shot.empty()) { save(out); shot.clear(); }
         const float ms = std::chrono::duration<float, std::milli>(Clock::now() - t0).count();
@@ -230,40 +257,39 @@ struct Engine {
             pipe->source_size(sw, sh); pipe->super_size(bw, bh);
             std::ostringstream o;
             o.precision(1); o << std::fixed;
-            o << "stats fps=" << 1000.f / interval << " total=" << cost << " worst=" << worst << " prepare=" << t.prepare << " upscale=" << t.upscale << " nr=" << t.nr
+            o << "stats fps=" << rate.fps() << " repeats=" << repeats << " total=" << cost << " worst=" << worst << " prepare=" << t.prepare << " upscale=" << t.upscale << " nr=" << t.nr
               << " source=" << sw << "x" << sh << " super=" << bw << "x" << bh << " video=" << ow << "x" << oh << "+" << int(r.x) << "+" << int(r.y) << " captured=" << w << "x" << h
-              << " spread=" << set.nr_spread << " enlarged=" << enlarged << " seen=" << seen << " shown=" << shown << " made=" << made << " times=" << (presenter && fg_problem.empty() ? times : 1) << " between=" << (times > 1 && framegen ? framegen->ms() : 0.f) << " beat=" << (beats ? beat / beats : 0) << " uneven=" << (beats ? uneven / beats : 0) << " lag=" << pacer.lag() << " put=" << (presenter ? presenter->shown() : 0) << " late=" << late << " delay=" << delay << " sound=" << (sound ? sound->now() * 1000 : 0) << " held=" << (sound ? sound->streams() : 0);
+              << " spread=" << set.nr_spread << " enlarged=" << enlarged << " seen=" << seen << " shown=" << shown << " made=" << made << " times=" << (presenter && fg_problem.empty() ? now_times() : 1) << " asked=" << (presenter && fg_problem.empty() ? times : 1) << " hz=" << hz << " between=" << (times > 1 && framegen ? framegen->ms() : 0.f) << " beat=" << (beats ? beat / beats : 0) << " uneven=" << (beats ? uneven / beats : 0) << " lead=" << ticks.lead() << " lag=" << pacer.lag() << " put=" << (presenter ? presenter->shown() : 0) << " late=" << late << " delay=" << delay << " sound=" << (sound ? sound->now() * 1000 : 0) << " held=" << (sound ? sound->streams() : 0);
             say(o.str());
-            worst = 0; beat = uneven = 0; beats = 0;
+            worst = 0; beat = uneven = 0; beats = repeats = 0;
         }
     }
-    void reached(int64_t at) {
-        const double gap = double(at - seen_last) * 1e-6;
-        if (seen_last && gap > 0 && gap < 100) { beat += gap; uneven += std::abs(gap - pacer.period() / times); ++beats; }
-        seen_last = at;
+    static double since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(t.time_since_epoch()).count(); }
+    int now_times() const { return fitting(times, rate.fps(), hz); }
+    // A frame was seen; due: when it was handed over. Even: as far from the one before it as they were meant to be.
+    void reached(int64_t ns, uint32_t refresh, double due) {
+        const double at = double(ns) * 1e-6, gap = at - seen_last;
+        if (seen_last > 0 && due_last > 0 && due > due_last && gap < 100) { beat += gap; uneven += std::abs(gap - (due - due_last)); ++beats; }
+        seen_last = at; due_last = due;
+        ticks.seen(at, refresh * 1e-6, due);
     }
     // The picture with frames in between, each at its time. False: show the picture alone, now.
     bool generate(Image& out, int64_t meant, Clock::time_point came, int x, int y, Overlay::Box clip, const std::vector<Overlay::Box>& holes, const Overlay::Seen& seen_at) {
-        if (!presenter || times < 2 || warm < 3) return false;
+        const int n = now_times();
+        if (!presenter || n < 2 || warm < 3) return false;
         if (const std::string e = presenter->error(); !e.empty()) throw std::runtime_error(e);
-        // The page around the video changed, not the video: a repeated picture is no step of the motion. What is shown already stays, or comes.
-        std::vector<int> at{x, y, clip.x0, clip.y0, clip.x1, clip.y1};
-        for (const auto& b : holes) at.insert(at.end(), {b.x0, b.y0, b.x1, b.y1});
-        const bool moved = at != placed;
-        placed = std::move(at);
-        repeats = pipe->timing().still && last_due != Clock::time_point{} ? repeats + 1 : 0;
-        if (repeats) return !moved && repeats % 8;   // now and then all the same: a very slow fade looks like a repeat too
-        const auto got = framegen->make(out, times);
+        const auto got = framegen->make(out, n);
         if (!framegen->problem().empty()) { fg_problem = framegen->problem(); return false; }
         if (got.empty()) return false;
-        const auto ms = [](Clock::time_point t) { return std::chrono::duration<double, std::milli>(t.time_since_epoch()).count(); };
-        auto due = pacer.next(meant > 0 ? double(meant) * 1e-6 : ms(came), ms(Clock::now()), times);
-        if (pipe->timing().cut || int(got.size()) != times) due = {due.back()};   // nothing lies between two scenes
+        auto due = pacer.next(meant > 0 ? double(meant) * 1e-6 : since(came), since(Clock::now()), n, rate.interval(), ticks.length() > 0 ? ticks.length() / 2 + ticks.lead() : 0);
+        for (double& t : due) t = ticks.aim(t);
+        if (pipe->timing().cut || int(got.size()) != n) due = {due.back()};   // nothing lies between two scenes
         const size_t skip = got.size() - std::min(got.size(), due.size());
         for (size_t k = 0; k < skip; ++k) got[k]->busy = false;
         for (size_t k = skip; k < got.size(); ++k) {
-            const auto t = std::max(last_due, Clock::time_point(std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double, std::milli>(due[k - skip]))));
-            presenter->add({t, got[k], x, y, clip, holes, [this, last = k + 1 == got.size() ? seen_at : nullptr](int64_t at) { reached(at); if (last) last(at); }});
+            const auto one = std::chrono::duration<double, std::milli>(ticks.length());   // never two for the same refresh
+            const auto t = std::max(last_due + std::chrono::duration_cast<Clock::duration>(one), Clock::time_point(std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double, std::milli>(due[k - skip]))));
+            presenter->add({t, got[k], x, y, clip, holes, [this, due = since(t), last = k + 1 == got.size() ? seen_at : nullptr](int64_t at, uint32_t refresh) { reached(at, refresh, due); if (last) last(at, refresh); }});
             last_due = t;
         }
         ++shown; made += int(got.size() - skip) - 1;
@@ -346,6 +372,10 @@ struct Engine {
             pollfd p[3] = {{wl_display_get_fd(wl.display), POLLIN, 0}, {capture->fd(), POLLIN, 0}, {0, POLLIN, 0}};
             int wait = -1;
             if (waiting) wait = std::max(0, int(std::chrono::duration_cast<std::chrono::milliseconds>(settled - Clock::now()).count()) + 1);
+            if (presenter && !resting && capture->running()) {   // paused, perhaps: say so once it is certain
+                const int left = std::max(0, int(std::chrono::duration_cast<std::chrono::milliseconds>(last_new + std::chrono::milliseconds(250) - Clock::now()).count()) + 1);
+                wait = wait < 0 ? left : std::min(wait, left);
+            }
             const int events = ::poll(p, 3, wait);
             if (events < 0) { wl_display_cancel_read(wl.display); if (errno == EINTR) continue; return; }
             if (p[0].revents & POLLIN) wl_display_read_events(wl.display); else wl_display_cancel_read(wl.display);
@@ -360,6 +390,7 @@ struct Engine {
                 for (size_t e; (e = pending.find('\n')) != std::string::npos; pending.erase(0, e + 1)) if (!command(pending.substr(0, e))) return;
             }
             if (overlay->closed) { overlay->closed = false; hide(); }
+            if (presenter && !resting && Clock::now() - last_new > std::chrono::milliseconds(250)) { resting = true; still(true); }
             if (capture->running()) { frame(); if (waiting && Clock::now() >= settled) frame(true); }
         }
     }
@@ -384,7 +415,7 @@ int main(int argc, char** argv) {
         e.presenter.reset();
         if (e.gpu.device) vkQueueWaitIdle(e.gpu.queue);
         e.framegen.reset();
-        e.sound.reset(); e.capture.reset(); e.stream.close(); e.overlay.reset(); e.finder.reset(); e.pipe.reset();
+        e.sound.reset(); e.capture.reset(); e.stream.close(); e.overlay.reset(); e.finder.reset(); e.check.reset(); e.pipe.reset();
         e.gpu.destroy();
     }
     return result;

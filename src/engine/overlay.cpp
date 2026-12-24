@@ -16,8 +16,8 @@ namespace nrv {
 
 static const wl_output_listener kOutput = {
     [](void*, wl_output*, int32_t, int32_t, int32_t, int32_t, int32_t, const char*, const char*, int32_t) {},
-    [](void*, wl_output*, uint32_t, int32_t, int32_t, int32_t) {}, [](void*, wl_output*) {}, [](void*, wl_output*, int32_t) {},
-    [](void* d, wl_output*, const char* n) { static_cast<std::pair<wl_output*, std::string>*>(d)->second = n; },
+    [](void* d, wl_output*, uint32_t flags, int32_t, int32_t, int32_t mhz) { if (flags & WL_OUTPUT_MODE_CURRENT) static_cast<Wayland::Output*>(d)->hz = mhz / 1000.0; }, [](void*, wl_output*) {}, [](void*, wl_output*, int32_t) {},
+    [](void* d, wl_output*, const char* n) { static_cast<Wayland::Output*>(d)->name = n; },
     [](void*, wl_output*, const char*) {}};
 
 static const wl_registry_listener kRegistry = {
@@ -32,13 +32,13 @@ static const wl_registry_listener kRegistry = {
         else if (is(wp_fractional_scale_manager_v1_interface)) w->scales = static_cast<wp_fractional_scale_manager_v1*>(wl_registry_bind(r, id, &wp_fractional_scale_manager_v1_interface, 1));
         else if (is(wl_output_interface) && v >= 4) {
             auto& o = w->outputs[id];
-            o.first = static_cast<wl_output*>(wl_registry_bind(r, id, &wl_output_interface, 4));
-            wl_output_add_listener(o.first, &kOutput, &o);
+            o.handle = static_cast<wl_output*>(wl_registry_bind(r, id, &wl_output_interface, 4));
+            wl_output_add_listener(o.handle, &kOutput, &o);
         }
     },
     [](void* d, wl_registry*, uint32_t id) {
         auto* w = static_cast<Wayland*>(d);
-        if (auto i = w->outputs.find(id); i != w->outputs.end()) { wl_output_release(i->second.first); w->outputs.erase(i); }
+        if (auto i = w->outputs.find(id); i != w->outputs.end()) { wl_output_release(i->second.handle); w->outputs.erase(i); }
     }};
 
 void Wayland::connect() {
@@ -51,7 +51,7 @@ void Wayland::connect() {
     if (!screencast) throw std::runtime_error("KWin did not allow window capture. Run the installer again: it registers this program with KWin");
 }
 wl_output* Wayland::output(const std::string& name) const {
-    for (auto& [id, o] : outputs) if (o.second == name) return o.first;
+    for (auto& [id, o] : outputs) if (o.name == name) return o.handle;
     return nullptr;
 }
 Wayland::~Wayland() { if (display) wl_display_disconnect(display); }
@@ -191,9 +191,9 @@ void Overlay::make_swapchain() {
 using Seen = Overlay::Seen;
 static const wp_presentation_feedback_listener kSeen = {
     [](void*, struct wp_presentation_feedback*, wl_output*) {},
-    [](void* d, struct wp_presentation_feedback* f, uint32_t hi, uint32_t lo, uint32_t ns, uint32_t, uint32_t, uint32_t, uint32_t) {
+    [](void* d, struct wp_presentation_feedback* f, uint32_t hi, uint32_t lo, uint32_t ns, uint32_t refresh, uint32_t, uint32_t, uint32_t) {
         auto* s = static_cast<Seen*>(d);
-        (*s)(int64_t((uint64_t(hi) << 32) | lo) * 1'000'000'000 + ns);
+        (*s)(int64_t((uint64_t(hi) << 32) | lo) * 1'000'000'000 + ns, refresh);
         delete s; wp_presentation_feedback_destroy(f);
     },
     [](void* d, struct wp_presentation_feedback* f) { delete static_cast<Seen*>(d); wp_presentation_feedback_destroy(f); }};

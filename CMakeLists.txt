@@ -22,7 +22,7 @@ file(COPY_FILE ${AMDNR_LIB} ${CMAKE_BINARY_DIR}/libamdnr_vk.so.0 ONLY_IF_DIFFERE
 set(GEN ${CMAKE_BINARY_DIR}/gen)
 file(MAKE_DIRECTORY ${GEN})
 set(SPV)
-foreach(s prep half motion dense spatial down compose place change)
+foreach(s prep half motion dense spatial down compose place change repeat)
   add_custom_command(OUTPUT ${GEN}/${s}_spv.h
     COMMAND ${GLSLANG} -V --target-env vulkan1.3 --vn ${s}_spv -o ${GEN}/${s}_spv.h ${CMAKE_SOURCE_DIR}/src/shaders/${s}.comp
     DEPENDS src/shaders/${s}.comp VERBATIM)
