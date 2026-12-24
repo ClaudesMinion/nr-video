@@ -20,7 +20,7 @@
 #include <QVBoxLayout>
 #include <QWidget>
 
-// Neutral grays with one accent, the same as the AMDNR menu
+// Neutral grays with one accent, the same as the Everlit menu
 static const char* kStyle = R"(
 QWidget#window { background: #202022; }
 QLabel { color: #f0f0f1; }

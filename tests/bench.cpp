@@ -53,8 +53,7 @@ int main(int argc, char** argv) try {
     Gpu gpu; gpu.create(false);
     double s_player = 0, s_out = 0, q_player = 0, q_out = 0, d_ref = 0, d_player = 0, d_out = 0, tp = 0, tu = 0, tn = 0; int count = 0, cuts = 0;
     {
-        const std::string home = getenv("HOME");
-        Pipeline pipe(gpu, home + "/.local/share/amdnr/weights/310.9.16", home + "/.local/share/amdnr/root", Fsr4::find());
+        Pipeline pipe(gpu, everlit_data() + "/weights/310.9.16", everlit_data() + "/root", Fsr4::find());
         Settings st;
         st.upscaler = up == "fsr4" ? Upscaler::Fsr4 : up == "spatial" ? Upscaler::Spatial : Upscaler::Off;
         st.source_height = uint32_t(atoi(arg("--height", std::to_string(sh).c_str()).c_str()));

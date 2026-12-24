@@ -82,8 +82,7 @@ struct Engine {
         gpu.create(true, may_generate && why.empty());
         capture = std::make_unique<Capture>(gpu);
         overlay = std::make_unique<Overlay>(gpu, wl);
-        const std::string home = std::getenv("HOME");
-        pipe = std::make_unique<Pipeline>(gpu, home + "/.local/share/amdnr/weights/310.9.16", home + "/.local/share/amdnr/root", Fsr4::find());
+        pipe = std::make_unique<Pipeline>(gpu, everlit_data() + "/weights/310.9.16", everlit_data() + "/root", Fsr4::find());
         finder = std::make_unique<Finder>(gpu);
         if (may_generate && why.empty()) {
             framegen = std::make_unique<FrameGen>(gpu);

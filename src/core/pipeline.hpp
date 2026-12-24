@@ -3,9 +3,19 @@
 #include "amdnr_vk.h"
 #include "fsr4.hpp"
 #include <cstdio>
+#include <cstdlib>
+#include <filesystem>
 #include <string>
 
 namespace nrv {
+
+// Everlit's shaders and weights; under its first name where its installer hasn't moved them yet
+inline std::string everlit_data() {
+    const char* home = std::getenv("HOME");
+    const std::string share = std::string(home ? home : "") + "/.local/share/";
+    std::error_code ec;
+    return share + (!std::filesystem::exists(share + "everlit", ec) && std::filesystem::exists(share + "amdnr", ec) ? "amdnr" : "everlit");
+}
 
 enum class Upscaler { Off, Fsr4, Spatial };
 

@@ -11,10 +11,10 @@ set(CMAKE_BUILD_RPATH_USE_ORIGIN ON)
 set(CMAKE_BUILD_RPATH $ORIGIN)
 find_program(GLSLANG glslangValidator REQUIRED)
 
-set(AMDNR_DIR $ENV{HOME}/dev/linux-amdnr-rdna3 CACHE PATH "the linux-amdnr-rdna3 checkout, built")
+set(AMDNR_DIR $ENV{HOME}/dev/linux-amdnr-rdna3 CACHE PATH "the Everlit checkout, built")
 set(AMDNR_LIB ${AMDNR_DIR}/build/libamdnr_vk.so.0)
 if(NOT EXISTS ${AMDNR_LIB})
-  message(FATAL_ERROR "${AMDNR_LIB} is missing: build linux-amdnr-rdna3 first, or set AMDNR_DIR")
+  message(FATAL_ERROR "${AMDNR_LIB} is missing: build Everlit first, or set AMDNR_DIR")
 endif()
 # A copy of its own, so that work on the NR project cannot break this one while it runs.
 file(COPY_FILE ${AMDNR_LIB} ${CMAKE_BINARY_DIR}/libamdnr_vk.so.0 ONLY_IF_DIFFERENT)

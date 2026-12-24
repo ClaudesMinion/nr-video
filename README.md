@@ -9,7 +9,7 @@ in a window, in the middle of a web page, or full screen. Games are never touche
 1. KWin hands over the player's window (no screen recording of anything else).
 2. The video's part of it is brought back to the video's own size.
 3. FSR 4 enlarges it beyond the size it is shown at (1.5x by default), and it is scaled down again: super resolution.
-4. One pass of [DLSSNR-RDNA3](https://github.com/ClaudesMinion/linux-amdnr-rdna3) (`libamdnr_vk`).
+4. One pass of [Everlit](https://github.com/ClaudesMinion/Everlit) (`libamdnr_vk`).
 5. If wanted, LSFG (Lossless Scaling) makes one or two frames in between: 2x or 3x.
 6. The result is laid over the video. Clicks go through to the player; windows above the video stay above it.
 
@@ -29,8 +29,8 @@ back by the same amount. It moves there over four seconds, so the change is not 
     tools/install.sh            # for this user, no root
     tools/install.sh --remove
 
-It needs Plasma 6, Qt 6, PipeWire, Vulkan 1.3 with `VK_EXT_descriptor_buffer`, a built DLSSNR-RDNA3 checkout (`-DAMDNR_DIR=`, default
-`~/dev/linux-amdnr-rdna3`) and the FSR 4 library of fsr4-vk (`/opt/lichii-bin/lib/amd_fidelityfx_upscaler_vk.so`, from the Lichii package).
+It needs Plasma 6, Qt 6, PipeWire, Vulkan 1.3 with `VK_EXT_descriptor_buffer`, a built Everlit checkout (`-DAMDNR_DIR=`, default
+`~/dev/linux-amdnr-rdna3`, the name it had at first) and the FSR 4 library of fsr4-vk (`/opt/lichii-bin/lib/amd_fidelityfx_upscaler_vk.so`, from the Lichii package).
 
 For browsers, also load the helper: `chrome://extensions` → Developer mode → Load unpacked → `~/.local/lib/nr-video/extension`.
 It tells the app where the video is in the page and how large it really is. It sends nothing over the network. Without it the video is found by its
