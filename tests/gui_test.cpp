@@ -56,6 +56,23 @@ int main(int argc, char** argv) {
         expect(row("Quality")->isEnabled(), "quality usable with NR");
         b->click(); expect(!row("Quality")->isEnabled() && !row("Strength")->isEnabled(), "quality greyed out without NR");
     }
+    flip("Auto HDR", "hdr");
+    expect(c.value("peak").toInt() == 600 && c.value("paper").toInt() == 203 && !c.value("hdr").toBool(), "HDR defaults");
+    if (auto *r = row("Auto HDR"), *peak = row("Peak"), *paper = row("Paper white"); r && peak && paper) {
+        auto* b = r->findChild<QAbstractButton*>();
+        expect(!peak->isEnabled() && !paper->isEnabled(), "peak and paper white greyed while Auto HDR is off");
+        b->click(); expect(peak->isEnabled() && paper->isEnabled(), "peak and paper white usable with Auto HDR");
+        const auto nits = [&](QWidget* w, const char* key, int from, int to) {
+            auto* s = w->findChild<QSlider*>(); expect(s->minimum() == from && s->maximum() == to, QString(key) + ": range");
+            for (int v : {from, (from + to) / 2, to}) { s->setValue(v); expect(c.value(key).toInt() == v && w->findChild<QLabel*>("value")->text() == QString::number(v) + " nits", QString(key) + " = " + QString::number(v)); }
+        };
+        nits(peak, "peak", 300, 2000); nits(paper, "paper", 80, 500);
+        expect(r->toolTip() == "Shows SDR video in HDR", "tooltip of Auto HDR");
+        c.line("hdr 0"); expect(!r->isEnabled() && !peak->isEnabled() && !paper->isEnabled() && r->toolTip() == "Turn on HDR in the display settings", "greyed without HDR");
+        c.line("hdr 1"); expect(r->isEnabled() && peak->isEnabled(), "usable again with HDR");
+        b->click();
+    }
+    if (argc > 1) w.grab().save(argv[1]);
     std::printf("%d checks, %d wrong\n", done, bad);
     return bad ? 1 : 0;
 }

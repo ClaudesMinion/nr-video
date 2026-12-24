@@ -53,7 +53,7 @@ pkg_check_modules(WL REQUIRED IMPORTED_TARGET wayland-client)
 pkg_get_variable(WLP wayland-protocols pkgdatadir)
 find_program(SCANNER wayland-scanner REQUIRED)
 set(PROTO)
-foreach(x ${WLP}/stable/presentation-time/presentation-time.xml ${WLP}/stable/viewporter/viewporter.xml ${WLP}/staging/fractional-scale/fractional-scale-v1.xml
+foreach(x ${WLP}/stable/presentation-time/presentation-time.xml ${WLP}/stable/viewporter/viewporter.xml ${WLP}/staging/fractional-scale/fractional-scale-v1.xml ${WLP}/staging/color-management/color-management-v1.xml
           ${CMAKE_SOURCE_DIR}/protocols/wlr-layer-shell-unstable-v1.xml ${CMAKE_SOURCE_DIR}/protocols/zkde-screencast-unstable-v1.xml)
   get_filename_component(n ${x} NAME_WE)
   add_custom_command(OUTPUT ${GEN}/${n}.c ${GEN}/${n}-client.h
@@ -64,6 +64,10 @@ endforeach()
 add_executable(nr-video-engine src/engine/main.cpp src/engine/capture.cpp src/engine/overlay.cpp src/engine/audio.cpp ${PROTO})
 target_include_directories(nr-video-engine PRIVATE ${GEN})
 target_link_libraries(nr-video-engine PRIVATE nrv_core PkgConfig::PW PkgConfig::WL)
+
+add_executable(hdr_try tests/hdr_try.cpp src/engine/overlay.cpp ${PROTO})
+target_include_directories(hdr_try PRIVATE src/engine ${GEN})
+target_link_libraries(hdr_try PRIVATE nrv_core PkgConfig::WL)
 
 # The app: settings window, taskbar icon, and the browser's native helper
 find_package(Qt6 REQUIRED COMPONENTS Widgets DBus Network Svg)

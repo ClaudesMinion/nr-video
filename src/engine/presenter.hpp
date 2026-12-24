@@ -15,6 +15,7 @@ public:
     struct Item {
         Clock::time_point due;
         FrameGen::Picture* picture;
+        FrameGen::Picture* real;          // the one these frames lead up to: shown last, so it is still there
         int x, y;
         Overlay::Box clip;
         std::vector<Overlay::Box> holes;
@@ -47,7 +48,7 @@ private:
             working_ = true;
             g.unlock();
             bool ok = false; std::string e;
-            try { ok = overlay_.present(&i.picture->image, i.x, i.y, i.clip, i.holes, std::move(i.seen)); }
+            try { ok = overlay_.present(&i.picture->image, i.x, i.y, i.clip, i.holes, std::move(i.seen), &i.real->image); }
             catch (const std::exception& x) { e = x.what(); }
             i.picture->busy = false;
             g.lock();

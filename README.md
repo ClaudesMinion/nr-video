@@ -16,6 +16,10 @@ in a window, in the middle of a web page, or full screen. Games are never touche
 
 A video that is already as large as its place on the screen goes through the same steps, with FSR's sharpening added: without it, this would soften the picture.
 
+**Auto HDR.** Off by default, under "HDR", when HDR is on in the display settings. The video is shown in HDR10: up to about 80 % white it keeps its
+brightness, above that it rises to the peak you set. Paper white 203 is the white of the page around it, whatever KDE's SDR brightness is.
+White subtitles and title cards rise too. The same maths as Everlit's Auto HDR.
+
 **LSFG.** Off, 2x or 3x under "Frame generation". It uses the installed lsfg-vk 2 and the `lsfg-vk.dll` of Lossless Scaling from Steam, both unchanged;
 `~/.config/lsfg-vk/conf.toml` is only read. lsfg-vk is made for games: it would work on the whole sheet over the screen and show its frames right
 behind each other. So the video alone is shown to it on a surface that is no screen, a small Vulkan layer of ours below it (`src/layer`) collects the

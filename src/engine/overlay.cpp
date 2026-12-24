@@ -1,5 +1,6 @@
 #define VK_USE_PLATFORM_WAYLAND_KHR
 #include "overlay.hpp"
+#include "color-management-v1-client.h"
 #include "fractional-scale-v1-client.h"
 #include "presentation-time-client.h"
 #include "framegen.hpp"
@@ -10,6 +11,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <unistd.h>
 #include <vulkan/vulkan_wayland.h>
 
 namespace nrv {
@@ -19,6 +21,48 @@ static const wl_output_listener kOutput = {
     [](void* d, wl_output*, uint32_t flags, int32_t, int32_t, int32_t mhz) { if (flags & WL_OUTPUT_MODE_CURRENT) static_cast<Wayland::Output*>(d)->hz = mhz / 1000.0; }, [](void*, wl_output*) {}, [](void*, wl_output*, int32_t) {},
     [](void* d, wl_output*, const char* n) { static_cast<Wayland::Output*>(d)->name = n; },
     [](void*, wl_output*, const char*) {}};
+
+// What a screen shows, as KWin tells it: with HDR on its brightest is above paper white
+static const wp_color_management_output_v1_listener kColor = {
+    [](void* d, wp_color_management_output_v1*) { static_cast<Wayland::Output*>(d)->changed = true; }};
+struct Described { Wayland::Output* o; bool ready = false, over = false; };
+static const wp_image_description_v1_listener kDescription = {
+    [](void* d, wp_image_description_v1*, uint32_t, const char*) { static_cast<Described*>(d)->over = true; },
+    [](void* d, wp_image_description_v1*, uint32_t) { static_cast<Described*>(d)->ready = true; },
+    [](void* d, wp_image_description_v1*, uint32_t, uint32_t) { static_cast<Described*>(d)->ready = true; }};
+static const wp_image_description_info_v1_listener kInfo = {
+    [](void* d, wp_image_description_info_v1*) { static_cast<Described*>(d)->over = true; },
+    [](void*, wp_image_description_info_v1*, int32_t fd, uint32_t) { close(fd); },
+    [](void*, wp_image_description_info_v1*, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t) {},
+    [](void*, wp_image_description_info_v1*, uint32_t) {}, [](void*, wp_image_description_info_v1*, uint32_t) {}, [](void*, wp_image_description_info_v1*, uint32_t) {},
+    [](void* d, wp_image_description_info_v1*, uint32_t, uint32_t, uint32_t white) { static_cast<Described*>(d)->o->white = white; },
+    [](void*, wp_image_description_info_v1*, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t) {},
+    [](void* d, wp_image_description_info_v1*, uint32_t, uint32_t peak) { static_cast<Described*>(d)->o->peak = peak; },
+    [](void*, wp_image_description_info_v1*, uint32_t) {}, [](void*, wp_image_description_info_v1*, uint32_t) {}};
+
+bool Wayland::look() {
+    bool news = false;
+    for (auto& [id, o] : outputs) {
+        if (!o.changed) continue;
+        o.changed = false;
+        Described d{&o};
+        auto* image = wp_color_management_output_v1_get_image_description(o.color);
+        wp_image_description_v1_add_listener(image, &kDescription, &d);
+        while (!d.ready && !d.over && wl_display_roundtrip(display) >= 0) {}
+        if (d.ready) {
+            wp_image_description_info_v1_add_listener(wp_image_description_v1_get_information(image), &kInfo, &d);
+            while (!d.over && wl_display_roundtrip(display) >= 0) {}
+        }
+        wp_image_description_v1_destroy(image);
+        const bool hdr = d.ready && o.white > 0 && o.peak > o.white * 1.05;
+        news |= hdr != o.hdr; o.hdr = hdr;
+    }
+    return news;
+}
+bool Wayland::hdr(const std::string& name) const {
+    for (auto& [id, o] : outputs) if (o.hdr && (name.empty() || o.name == name)) return true;
+    return false;
+}
 
 static const wl_registry_listener kRegistry = {
     [](void* d, wl_registry* r, uint32_t id, const char* n, uint32_t v) {
@@ -30,23 +74,37 @@ static const wl_registry_listener kRegistry = {
         else if (is(wp_viewporter_interface)) w->viewporter = static_cast<wp_viewporter*>(wl_registry_bind(r, id, &wp_viewporter_interface, 1));
         else if (is(wp_presentation_interface)) w->presentation = static_cast<wp_presentation*>(wl_registry_bind(r, id, &wp_presentation_interface, 1));
         else if (is(wp_fractional_scale_manager_v1_interface)) w->scales = static_cast<wp_fractional_scale_manager_v1*>(wl_registry_bind(r, id, &wp_fractional_scale_manager_v1_interface, 1));
+        else if (is(wp_color_manager_v1_interface)) {
+            static const wp_color_manager_v1_listener none = {[](void*, wp_color_manager_v1*, uint32_t) {}, [](void*, wp_color_manager_v1*, uint32_t) {}, [](void*, wp_color_manager_v1*, uint32_t) {}, [](void*, wp_color_manager_v1*, uint32_t) {}, [](void*, wp_color_manager_v1*) {}};
+            w->colors = static_cast<wp_color_manager_v1*>(wl_registry_bind(r, id, &wp_color_manager_v1_interface, 1));
+            wp_color_manager_v1_add_listener(w->colors, &none, nullptr);
+            for (auto& [k, o] : w->outputs) w->watch(o);
+        }
         else if (is(wl_output_interface) && v >= 4) {
             auto& o = w->outputs[id];
             o.handle = static_cast<wl_output*>(wl_registry_bind(r, id, &wl_output_interface, 4));
             wl_output_add_listener(o.handle, &kOutput, &o);
+            w->watch(o);
         }
     },
     [](void* d, wl_registry*, uint32_t id) {
         auto* w = static_cast<Wayland*>(d);
-        if (auto i = w->outputs.find(id); i != w->outputs.end()) { wl_output_release(i->second.handle); w->outputs.erase(i); }
+        if (auto i = w->outputs.find(id); i != w->outputs.end()) { if (i->second.color) wp_color_management_output_v1_destroy(i->second.color); wl_output_release(i->second.handle); w->outputs.erase(i); }
     }};
 
+void Wayland::watch(Output& o) {
+    if (!colors || o.color) return;
+    o.color = wp_color_manager_v1_get_output(colors, o.handle);
+    wp_color_management_output_v1_add_listener(o.color, &kColor, &o);
+    o.changed = true;
+}
 void Wayland::connect() {
     display = wl_display_connect(nullptr);
     if (!display) throw std::runtime_error("no Wayland desktop to connect to");
     wl_registry_add_listener(wl_display_get_registry(display), &kRegistry, this);
     wl_display_roundtrip(display);
     wl_display_roundtrip(display);
+    look();
     if (!compositor || !layers || !viewporter || !scales) throw std::runtime_error("the desktop lacks a feature the overlay needs (KDE Plasma 6 on Wayland is supported)");
     if (!screencast) throw std::runtime_error("KWin did not allow window capture. Run the installer again: it registers this program with KWin");
 }
@@ -77,6 +135,7 @@ Overlay::Overlay(Gpu& gpu, Wayland& wl) : gpu_(gpu), wl_(wl) {
     const auto get = [&](auto& f, const char* n) { f = reinterpret_cast<std::remove_reference_t<decltype(f)>>(from(gpu.device, n)); };
     get(create_chain_, "vkCreateSwapchainKHR"); get(destroy_chain_, "vkDestroySwapchainKHR"); get(chain_images_, "vkGetSwapchainImagesKHR");
     get(acquire_, "vkAcquireNextImageKHR"); get(present_, "vkQueuePresentKHR");
+    get(metadata_, "vkSetHdrMetadataEXT");
 }
 
 void Overlay::show(wl_output* output) {
@@ -96,6 +155,12 @@ void Overlay::show(wl_output* output) {
     wl_region_destroy(none);
     wl_surface_commit(surface_);
     closed = false;
+}
+
+void Overlay::hdr(bool on, float paper, float peak, float split) {
+    std::lock_guard g(lock_);
+    if (on != hdr_) stale_ = true;   // the sheet has to be made anew
+    hdr_ = on; paper_ = paper; peak_ = std::max(peak, paper); split_ = split;
 }
 
 void Overlay::configure(uint32_t serial, uint32_t w, uint32_t h) {
@@ -140,6 +205,9 @@ void Overlay::hide() {
     wl_display_flush(wl_.display);
 }
 
+struct Place { int x, y, w, h, clip[4], cuts; float paper, peak, knee; int hdr, line; };
+static constexpr float kKnee = 0.6f;   // where, in linear light, the brightening starts: as in Everlit
+
 void Overlay::make_swapchain() {
     if (!vk_surface_) {
         VkWaylandSurfaceCreateInfoKHR si{VK_STRUCTURE_TYPE_WAYLAND_SURFACE_CREATE_INFO_KHR, nullptr, 0, wl_.display, surface_};
@@ -156,7 +224,7 @@ void Overlay::make_swapchain() {
         NRV_CHECK(vkCreateCommandPool(gpu_.device, &pc, nullptr, &pool_));
         VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, pool_, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
         NRV_CHECK(vkAllocateCommandBuffers(gpu_.device, &ai, &cmd_));
-        place_.create(gpu_, place_spv, sizeof place_spv, "tib", 36);
+        place_.create(gpu_, place_spv, sizeof place_spv, "tibt", sizeof(Place));
         cuts_ = gpu_.buffer(64 * 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
         blank_ = gpu_.image(1, 1, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_SAMPLED_BIT);
     }
@@ -169,6 +237,8 @@ void Overlay::make_swapchain() {
     vkGetPhysicalDeviceSurfaceFormatsKHR(gpu_.physical, vk_surface_, &n, f.data());
     VkSurfaceFormatKHR pick{VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR};
     for (auto& x : f) if (x.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR && (x.format == VK_FORMAT_A2B10G10R10_UNORM_PACK32 || x.format == VK_FORMAT_A2R10G10B10_UNORM_PACK32)) { pick = x; break; }
+    chain_hdr_ = false; told_ = 0;
+    if (hdr_) for (auto& x : f) if (x.colorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT && (x.format == VK_FORMAT_A2B10G10R10_UNORM_PACK32 || x.format == VK_FORMAT_A2R10G10B10_UNORM_PACK32)) { pick = x; chain_hdr_ = true; break; }
     VkSurfaceCapabilitiesKHR caps;
     vkGetPhysicalDeviceSurfaceCapabilitiesKHR(gpu_.physical, vk_surface_, &caps);
     VkSwapchainCreateInfoKHR ci{VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR};
@@ -198,7 +268,7 @@ static const wp_presentation_feedback_listener kSeen = {
     },
     [](void* d, struct wp_presentation_feedback* f) { delete static_cast<Seen*>(d); wp_presentation_feedback_destroy(f); }};
 
-bool Overlay::present(Image* p, int x, int y, Box clip, const std::vector<Box>& cuts, Seen seen) {
+bool Overlay::present(Image* p, int x, int y, Box clip, const std::vector<Box>& cuts, Seen seen, Image* exact) {
     std::lock_guard g(lock_);
     if (!ready()) return false;
     if (!chain_ || stale_) make_swapchain();
@@ -215,8 +285,15 @@ bool Overlay::present(Image* p, int x, int y, Box clip, const std::vector<Box>& 
     if (blank_.layout != VK_IMAGE_LAYOUT_GENERAL) to_layout(cmd_, blank_, VK_IMAGE_LAYOUT_GENERAL);
     const int n = int(std::min<size_t>(cuts.size(), 64));
     if (n) std::memcpy(cuts_.mapped, cuts.data(), size_t(n) * sizeof(Box));
-    const int pc[9] = {x, y, p ? int(p->w) : 0, p ? int(p->h) : 0, clip.x0, clip.y0, clip.x1, clip.y1, n};
-    place_.run(gpu_, cmd_, {Kernel::tex(p ? *p : blank_), Kernel::img(target), Kernel::buf(cuts_)}, pc, (extent_.width + 7) / 8, (extent_.height + 7) / 8);
+    if (chain_hdr_ && metadata_ && told_ != peak_) {   // or the desktop expects 10000 nits and darkens it all
+        told_ = peak_;
+        VkHdrMetadataEXT m{VK_STRUCTURE_TYPE_HDR_METADATA_EXT};
+        m.displayPrimaryRed = {0.708f, 0.292f}; m.displayPrimaryGreen = {0.170f, 0.797f}; m.displayPrimaryBlue = {0.131f, 0.046f}; m.whitePoint = {0.3127f, 0.3290f};
+        m.maxLuminance = peak_; m.minLuminance = 0.001f; m.maxContentLightLevel = peak_; m.maxFrameAverageLightLevel = paper_;
+        metadata_(gpu_.device, 1, &chain_, &m);
+    }
+    const Place pc{x, y, p ? int(p->w) : 0, p ? int(p->h) : 0, {clip.x0, clip.y0, clip.x1, clip.y1}, n, paper_, peak_, kKnee, chain_hdr_, p ? int(std::lround(split_ * float(p->w))) : 0};
+    place_.run(gpu_, cmd_, {Kernel::tex(p ? *p : blank_), Kernel::img(target), Kernel::buf(cuts_), Kernel::tex(p ? exact ? *exact : *p : blank_)}, &pc, (extent_.width + 7) / 8, (extent_.height + 7) / 8);
     to_layout(cmd_, target, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
     NRV_CHECK(vkEndCommandBuffer(cmd_));
     const VkPipelineStageFlags at = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;

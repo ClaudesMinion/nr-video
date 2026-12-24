@@ -1,7 +1,8 @@
 #include <filesystem>
 // nr-video-engine: captures one full-screen window, enhances it, shows it on top. Driven by lines on standard input:
 //   set <name> <value>      upscaler fsr4|spatial|off, super 1..2 or auto, video <rows> (0: as shown), sharpness, nr 0|1, quality 1..5,
-//                           strength, steady 0|1, compare 0..1, frames 1|2|3 (times the video's own; more than 1 needs --frames at the start)
+//                           strength, steady 0|1, compare 0..1, frames 1|2|3 (times the video's own; more than 1 needs --frames at the start),
+//                           hdr 0|1, peak <nits>, paper <nits>
 //   show <window uuid> <output name>     hide     quit     shot <file.ppm>
 //   place <x> <y> <w> <h>                where the window is on its output, desktop units
 //   cuts <x> <y> <w> <h> ...             what lies on top of it, the same units; none: nothing
@@ -13,7 +14,7 @@
 //   rate <fps>                           the video's frame rate when the browser knows it; 0: read it from the pictures
 //   sound <pid>                          hold the sound of this program back by the picture's delay; 0: none
 //   pause 0|1                            clear the overlay, while the window is being moved
-// and answers with lines: ready, state idle|starting|on, stats ..., problem ..., error ...
+// and answers with lines: ready, hdr 0|1 (whether a screen has it switched on), state idle|starting|on, stats ..., problem ..., error ...
 #include "audio.hpp"
 #include "capture.hpp"
 #include "finder.hpp"
@@ -85,7 +86,9 @@ struct Engine {
     Clock::time_point settled{};   // when the video's new size counts as final
     bool waiting = false;
     int shown = 0, seen = 0, late = 0, steady = 0;
+    bool want_hdr = false; float peak = 600, paper = 203;
 
+    void tell_hdr() { overlay->hdr(want_hdr && wl.hdr(output), paper, peak, set.compare); }
     void begin() {
         wl.connect();
         std::string why = may_generate ? FrameGen::prepare("nr-video-engine") : "";
@@ -105,6 +108,7 @@ struct Engine {
         stream.created = [this](uint32_t node) { capture->start(node); };
         stream.ended = [this](std::string e) { if (!e.empty()) say("error KWin: " + e); hide(); };
         say("ready");
+        say(wl.hdr() ? "hdr 1" : "hdr 0");
     }
     // Nothing more comes from the other thread. again: the next picture has nothing to do with the last.
     void still(bool again) {
@@ -166,7 +170,7 @@ struct Engine {
         if (!in) return;
         w = in->w; h = in->h;
         const auto t0 = Clock::now();
-        if (!overlay->exists()) { overlay->show(wl.output(output)); wl_display_roundtrip(wl.display); wl_display_roundtrip(wl.display); for (auto& [id, o] : wl.outputs) if (o.name == output) hz = o.hz; }
+        if (!overlay->exists()) { tell_hdr(); overlay->show(wl.output(output)); wl_display_roundtrip(wl.display); wl_display_roundtrip(wl.display); for (auto& [id, o] : wl.outputs) if (o.name == output) hz = o.hz; }
         if (!overlay->ready()) { capture->release(); return; }
         // The video's rectangle in the window, whole pixels.
         Rect r{0, 0, float(w), float(h)};
@@ -263,7 +267,7 @@ struct Engine {
             o.precision(1); o << std::fixed;
             o << "stats fps=" << rate.fps() << " rate=" << (rate.told() ? "browser" : "measured") << " repeats=" << repeats << " total=" << cost << " worst=" << worst << " prepare=" << t.prepare << " upscale=" << t.upscale << " nr=" << t.nr
               << " source=" << sw << "x" << sh << " super=" << bw << "x" << bh << " video=" << ow << "x" << oh << "+" << int(r.x) << "+" << int(r.y) << " captured=" << w << "x" << h
-              << " spread=" << set.nr_spread << " enlarged=" << enlarged << " seen=" << seen << " shown=" << shown << " made=" << made << " times=" << (presenter && fg_problem.empty() ? now_times() : 1) << " asked=" << (presenter && fg_problem.empty() ? times : 1) << " hz=" << hz << " between=" << (times > 1 && framegen ? framegen->ms() : 0.f) << " beat=" << (beats ? beat / beats : 0) << " uneven=" << (beats ? uneven / beats : 0) << " lead=" << ticks.lead() << " lag=" << pacer.lag() << " put=" << (presenter ? presenter->shown() : 0) << " late=" << late << " delay=" << delay << " sound=" << (sound ? sound->now() * 1000 : 0) << " held=" << (sound ? sound->streams() : 0);
+              << " spread=" << set.nr_spread << " enlarged=" << enlarged << " seen=" << seen << " shown=" << shown << " made=" << made << " hdr=" << overlay->in_hdr() << " times=" << (presenter && fg_problem.empty() ? now_times() : 1) << " asked=" << (presenter && fg_problem.empty() ? times : 1) << " hz=" << hz << " between=" << (times > 1 && framegen ? framegen->ms() : 0.f) << " beat=" << (beats ? beat / beats : 0) << " uneven=" << (beats ? uneven / beats : 0) << " lead=" << ticks.lead() << " lag=" << pacer.lag() << " put=" << (presenter ? presenter->shown() : 0) << " late=" << late << " delay=" << delay << " sound=" << (sound ? sound->now() * 1000 : 0) << " held=" << (sound ? sound->streams() : 0);
             say(o.str());
             worst = 0; beat = uneven = 0; beats = repeats = 0;
         }
@@ -293,7 +297,7 @@ struct Engine {
         for (size_t k = skip; k < got.size(); ++k) {
             const auto one = std::chrono::duration<double, std::milli>(ticks.length());   // never two for the same refresh
             const auto t = std::max(last_due + std::chrono::duration_cast<Clock::duration>(one), Clock::time_point(std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double, std::milli>(due[k - skip]))));
-            presenter->add({t, got[k], x, y, clip, holes, [this, due = since(t), last = k + 1 == got.size() ? seen_at : nullptr](int64_t at, uint32_t refresh) { reached(at, refresh, due); if (last) last(at, refresh); }});
+            presenter->add({t, got[k], got.back(), x, y, clip, holes, [this, due = since(t), last = k + 1 == got.size() ? seen_at : nullptr](int64_t at, uint32_t refresh) { reached(at, refresh, due); if (last) last(at, refresh); }});
             last_due = t;
         }
         ++shown; made += int(got.size() - skip) - 1;
@@ -365,7 +369,10 @@ struct Engine {
             else if (a == "quality") set.nr_quality = AmdnrPreset(std::clamp(std::atoi(b.c_str()), 1, 5)), steady = 0;
             else if (a == "strength") set.nr_strength = num(0, 1);
             else if (a == "steady") set.nr_steady = b == "1";
-            else if (a == "compare") set.compare = num(0, 1);
+            else if (a == "compare") { set.compare = num(0, 1); tell_hdr(); }
+            else if (a == "hdr") { want_hdr = b == "1"; tell_hdr(); }
+            else if (a == "peak") { peak = num(100, 10000); tell_hdr(); }
+            else if (a == "paper") { paper = num(50, 1000); tell_hdr(); }
         }
         return true;
     }
@@ -394,6 +401,7 @@ struct Engine {
                 pending.append(buf, size_t(n));
                 for (size_t e; (e = pending.find('\n')) != std::string::npos; pending.erase(0, e + 1)) if (!command(pending.substr(0, e))) return;
             }
+            if (wl.look()) { say(wl.hdr() ? "hdr 1" : "hdr 0"); tell_hdr(); dirty = true; }   // switched in the display settings
             if (overlay->closed) { overlay->closed = false; hide(); }
             if (presenter && !resting && Clock::now() - last_new > std::chrono::milliseconds(250)) { resting = true; still(true); }
             if (capture->running()) { frame(); if (waiting && Clock::now() >= settled) frame(true); }

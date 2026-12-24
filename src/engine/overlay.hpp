@@ -7,6 +7,7 @@
 #include <wayland-client.h>
 struct zwlr_layer_shell_v1; struct zwlr_layer_surface_v1; struct zkde_screencast_unstable_v1; struct zkde_screencast_stream_unstable_v1;
 struct wp_presentation; struct wp_viewporter; struct wp_viewport; struct wp_fractional_scale_manager_v1; struct wp_fractional_scale_v1;
+struct wp_color_manager_v1; struct wp_color_management_output_v1;
 
 namespace nrv {
 
@@ -18,10 +19,18 @@ struct Wayland {
     wp_viewporter* viewporter{};
     wp_presentation* presentation{};
     wp_fractional_scale_manager_v1* scales{};
-    struct Output { wl_output* handle{}; std::string name; double hz{}; };
+    wp_color_manager_v1* colors{};
+    struct Output {
+        wl_output* handle{}; std::string name; double hz{};
+        wp_color_management_output_v1* color{}; bool changed{};      // its colours have to be asked for again
+        double white{}, peak{}; bool hdr{};                          // nits; hdr: shows more than paper white
+    };
     std::map<uint32_t, Output> outputs;
     void connect();
+    void watch(Output& o);
     wl_output* output(const std::string& name) const;   // null: let KWin choose
+    bool look();                                        // asks for changed colours, true: HDR came or went somewhere
+    bool hdr(const std::string& name = {}) const;       // on this screen; no name: on any
     ~Wayland();
 };
 
@@ -48,8 +57,12 @@ public:
     struct Box { int x0, y0, x1, y1; };
     // seen: called on the engine's thread with the time it really reached the screen, monotonic ns, and the time between two refreshes, 0: varies.
     using Seen = std::function<void(int64_t, uint32_t)>;
-    bool present(Image* picture, int x, int y, Box clip, const std::vector<Box>& cuts, Seen seen = nullptr);
+    // exact: the real frame that follows, when picture is one that LSFG made.
+    bool present(Image* picture, int x, int y, Box clip, const std::vector<Box>& cuts, Seen seen = nullptr, Image* exact = nullptr);
     double scale() const { return scale_ / 120.0; }
+    // HDR10: video whites rise from paper up to peak, nits; left of split (0..1 of the video) they do not.
+    void hdr(bool on, float paper, float peak, float split);
+    bool in_hdr() const { return chain_hdr_; }
     // set by the listeners
     void configure(uint32_t serial, uint32_t w, uint32_t h);
     void set_scale(uint32_t s) { std::lock_guard g(lock_); if (s != scale_) { scale_ = s; stale_ = true; } }
@@ -68,7 +81,9 @@ private:
     wp_viewport* viewport_{};
     wp_fractional_scale_v1* fraction_{};
     uint32_t w_{}, h_{}, scale_{};
-    bool configured_{}, stale_{};
+    bool configured_{}, stale_{}, hdr_{}, chain_hdr_{};
+    float paper_ = 203, peak_ = 600, split_ = 0, told_ = 0;
+    PFN_vkSetHdrMetadataEXT metadata_{};
     VkSurfaceKHR vk_surface_{};
     VkSwapchainKHR chain_{};
     VkExtent2D extent_{};

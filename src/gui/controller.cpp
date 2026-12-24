@@ -15,10 +15,10 @@
 #include <cstdio>
 
 static const QHash<QString, QVariant> kDefaults = {
-    {"upscaler", "fsr4"}, {"super", "auto"}, {"video", 1080}, {"sharpness", 0.0}, {"nr", true}, {"quality", 4}, {"strength", 1.0}, {"steady", true}, {"compare", 0.0}, {"sound", true}, {"frames", 1},
+    {"upscaler", "fsr4"}, {"super", "auto"}, {"video", 1080}, {"sharpness", 0.0}, {"nr", true}, {"quality", 4}, {"strength", 1.0}, {"steady", true}, {"compare", 0.0}, {"sound", true}, {"frames", 1}, {"hdr", false}, {"peak", 600}, {"paper", 203},
     {"browsers", QStringList{"google-chrome", "chromium", "chromium-browser", "brave-browser", "microsoft-edge", "vivaldi-stable", "firefox", "librewolf", "zen"}},
     {"players", QStringList{"mpv", "vlc", "org.kde.haruna", "haruna", "org.kde.dragonplayer", "dragonplayer", "io.github.celluloid_player.celluloid", "smplayer", "mpc-qt", "org.gnome.totem", "org.gnome.showtime", "com.github.rafostar.clapper"}}};
-static const QStringList kEngineKeys = {"upscaler", "super", "video", "sharpness", "nr", "quality", "strength", "steady", "compare", "frames"};
+static const QStringList kEngineKeys = {"upscaler", "super", "video", "sharpness", "nr", "quality", "strength", "steady", "compare", "frames", "hdr", "peak", "paper"};
 
 static QString runtimeDir() { return QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation); }
 
@@ -69,7 +69,7 @@ void Controller::setValue(const QString& k, const QVariant& v) {
 void Controller::sendSettings() {
     for (const auto& k : kEngineKeys) {
         const QVariant v = value(k);
-        const bool flag = k == "nr" || k == "steady";
+        const bool flag = k == "nr" || k == "steady" || k == "hdr";
         send("set " + k + " " + (flag ? QString(v.toBool() ? "1" : "0") : v.toString()));
     }
 }
@@ -123,6 +123,7 @@ void Controller::line(const QString& l) {
     static const bool log = qEnvironmentVariableIsSet("NR_VIDEO_LOG");
     if (log) std::fprintf(stderr, "%s\n", qUtf8Printable(l));
     if (l == "ready") { ready_ = true; sendSettings(); say("Waiting for a video"); choose(); }
+    else if (l.startsWith("hdr ")) { hdr_ = l.mid(4) == "1"; Q_EMIT changed(); }
     else if (l.startsWith("error ")) { failed_ = true; say("Error", l.mid(6)); }
     else if (l.startsWith("problem ")) { problem_ = l.mid(8); if (!problem_.isEmpty()) say("Problem", problem_); }
     else if (l.startsWith("stats ")) {

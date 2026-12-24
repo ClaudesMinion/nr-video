@@ -18,6 +18,8 @@ public:
     QVariant value(const QString& key) const;
     void setValue(const QString& key, const QVariant& v);   // saved, and used at once
     bool helperSeen() const { return helper_; }
+    bool hdrOffered() const { return hdr_; }               // true until the engine says otherwise
+    void line(const QString& l);                            // one answer of the engine
     QString status() const { return status_; }
     QString detail() const { return detail_; }
 
@@ -32,7 +34,6 @@ private:
     void stopEngine();
     void send(const QString& line);
     void sendSettings();
-    void line(const QString& l);
     void choose();
     void drop();
     void forget();
@@ -51,7 +52,7 @@ private:
     QByteArray buffer_;
     QString target_, placed_, cuts_, area_, video_, rate_, sound_, status_, detail_, name_, problem_;
     bool frames_{};          // the engine was started able to generate frames
-    bool restarting_{};
+    bool restarting_{}, hdr_ = true;
     bool on_{}, ready_{}, helper_{}, paused_{}, failed_{};
     int crashes_{};
 };

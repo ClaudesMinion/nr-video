@@ -16,7 +16,12 @@ void Gpu::create(bool wayland, bool layer) {
     app.pApplicationName = "NR Video";
     app.apiVersion = VK_API_VERSION_1_3;
     std::vector<const char*> iext;
-    if (wayland) iext = {"VK_KHR_surface", "VK_KHR_wayland_surface"};
+    if (wayland) {
+        iext = {"VK_KHR_surface", "VK_KHR_wayland_surface"};
+        uint32_t n = 0; vkEnumerateInstanceExtensionProperties(nullptr, &n, nullptr);
+        std::vector<VkExtensionProperties> have(n); vkEnumerateInstanceExtensionProperties(nullptr, &n, have.data());
+        for (auto& h : have) if (!std::strcmp(h.extensionName, "VK_EXT_swapchain_colorspace")) iext.push_back("VK_EXT_swapchain_colorspace");   // HDR10
+    }
     if (layer) { if (!wayland) iext.push_back("VK_KHR_surface"); iext.push_back("VK_EXT_headless_surface"); }
     VkInstanceCreateInfo ii{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
     ii.pApplicationInfo = &app;
@@ -66,6 +71,7 @@ void Gpu::create(bool wayland, bool layer) {
     std::vector<const char*> need = {"VK_KHR_push_descriptor", "VK_EXT_descriptor_buffer", "VK_KHR_external_memory_fd",
                                      "VK_EXT_external_memory_dma_buf", "VK_EXT_image_drm_format_modifier"};
     if (wayland || layer) need.push_back("VK_KHR_swapchain");
+    if (wayland && has("VK_EXT_hdr_metadata")) need.push_back("VK_EXT_hdr_metadata");
     for (auto e : need) {
         if (!has(e)) throw std::runtime_error(std::string("the GPU driver lacks ") + e);
         ext.push_back(e);

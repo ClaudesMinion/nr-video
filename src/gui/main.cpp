@@ -113,7 +113,6 @@ public:
         needNr_ << row("Strength", slider("strength"));
         needNr_ << row("Steady lighting", toggle("steady"), "Less flicker.");
         connect(nr, &QAbstractButton::toggled, this, &Window::dim);
-        dim();
 
         section("FRAME GENERATION");
         row("LSFG", pills("frames", {{"Off", 1}, {"2×", 2}, {"3×", 3}}),
@@ -122,6 +121,12 @@ public:
         section("PLAYBACK");
         row("Sound in step", toggle("sound"), "Holds the sound back by the picture's delay.\nMeasured all the time and adjusted over four seconds.\nIn a browser it applies to the sound of all its tabs.");
         row("Compare", slider("compare"), "Left of the line: the player's own picture.");
+
+        section("HDR");
+        hdr_ = row("Auto HDR", toggle("hdr"));
+        connect(hdr_->findChild<QAbstractButton*>(), &QAbstractButton::toggled, this, &Window::dim);
+        needHdr_ << row("Peak", slider("peak", 300, 2000), "Your display's brightest white");
+        needHdr_ << row("Paper white", slider("paper", 80, 500), "Match the brightness of the page around the video");
 
         all_->addSpacing(8); all_->addWidget(rule()); all_->addSpacing(4);
         auto* open = named(new QPushButton("Show folder"), "flat");
@@ -209,8 +214,26 @@ private:
         l->addWidget(s, 1); l->addWidget(n);
         return w;
     }
-    void dim() { for (auto* w : needNr_) w->setEnabled(c_.value("nr").toBool()); }
+    QWidget* slider(const QString& key, int from, int to) {   // nits
+        auto* w = new QWidget; auto* l = new QHBoxLayout(w); l->setContentsMargins(0, 0, 0, 0); l->setSpacing(10);
+        auto* s = new QSlider(Qt::Horizontal); auto* n = named(new QLabel, "value");
+        s->setRange(from, to); s->setPageStep(50); s->setValue(c_.value(key).toInt());
+        n->setFixedWidth(n->fontMetrics().horizontalAdvance("2000 nits")); n->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+        const auto show = [n](int v) { n->setText(QString::number(v) + " nits"); };
+        show(s->value());
+        connect(s, &QSlider::valueChanged, this, [this, key, show](int v) { show(v); c_.setValue(key, v); });
+        l->addWidget(s, 1); l->addWidget(n);
+        return w;
+    }
+    void dim() {
+        for (auto* w : needNr_) w->setEnabled(c_.value("nr").toBool());
+        const bool can = c_.hdrOffered();
+        hdr_->setEnabled(can);
+        hdr_->setToolTip(can ? "Shows SDR video in HDR" : "Turn on HDR in the display settings");
+        for (auto* w : needHdr_) w->setEnabled(can && c_.value("hdr").toBool());
+    }
     void refresh() {
+        dim();
         status_->setText(c_.status());
         detail_->setText(c_.detail());
         power_->setChecked(c_.on());
@@ -223,7 +246,8 @@ private:
     QVBoxLayout* all_;
     QLabel *status_, *detail_, *helper_;
     Switch* power_;
-    QList<QWidget*> needNr_;
+    QList<QWidget*> needNr_, needHdr_;
+    QWidget* hdr_;
     QMenu menu_;
     QAction* toggle_;
     QSystemTrayIcon tray_;
