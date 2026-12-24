@@ -10,6 +10,7 @@
 //                                        pixels that sits at the bottom of the window
 //        inner <x> <y> <w> <h>         known, in desktop units from the window's corner
 //   video <w> <h>                        the video's own size when it is known; 0 0: not
+//   rate <fps>                           the video's frame rate when the browser knows it; 0: read it from the pictures
 //   sound <pid>                          hold the sound of this program back by the picture's delay; 0: none
 //   pause 0|1                            clear the overlay, while the window is being moved
 // and answers with lines: ready, state idle|starting|on, stats ..., problem ..., error ...
@@ -153,6 +154,11 @@ struct Engine {
             for (int k = 2; k >= 0; --k) if (steps[k] < set.super - 0.01f) { set.super = steps[k]; dirty = true; break; }
         }
     }
+    // The video has fewer pictures a second than was thought: more time for each, so automatic super resolution starts from the top again.
+    void slower_than(double before) {
+        if (rate.interval() < before * 1.1 || !auto_super || (set.super == super_wanted && set.nr_spread == 1)) return;
+        set.super = super_wanted; set.nr_spread = 1; steady = 0; dirty = true;
+    }
     // again: look at the picture that was kept, once the size has settled
     void frame(bool again = false) {
         uint32_t w = 0, h = 0;
@@ -211,9 +217,7 @@ struct Engine {
             if (last_frame != Clock::time_point{} && t0 - last_frame > std::chrono::seconds(1)) pipe->restart();
             last_frame = last_new = t0; resting = false; ++seen;
             rate.picture(meant > 0 ? double(meant) * 1e-6 : since(t0));
-            if (rate.interval() > before * 1.1 && auto_super && (set.super != super_wanted || set.nr_spread != 1)) {   // more time than was thought
-                set.super = super_wanted; set.nr_spread = 1; steady = 0; dirty = true;
-            }
+            slower_than(before);
         }
         const float interval = float(rate.interval());
         if (dirty) {
@@ -257,7 +261,7 @@ struct Engine {
             pipe->source_size(sw, sh); pipe->super_size(bw, bh);
             std::ostringstream o;
             o.precision(1); o << std::fixed;
-            o << "stats fps=" << rate.fps() << " repeats=" << repeats << " total=" << cost << " worst=" << worst << " prepare=" << t.prepare << " upscale=" << t.upscale << " nr=" << t.nr
+            o << "stats fps=" << rate.fps() << " rate=" << (rate.told() ? "browser" : "measured") << " repeats=" << repeats << " total=" << cost << " worst=" << worst << " prepare=" << t.prepare << " upscale=" << t.upscale << " nr=" << t.nr
               << " source=" << sw << "x" << sh << " super=" << bw << "x" << bh << " video=" << ow << "x" << oh << "+" << int(r.x) << "+" << int(r.y) << " captured=" << w << "x" << h
               << " spread=" << set.nr_spread << " enlarged=" << enlarged << " seen=" << seen << " shown=" << shown << " made=" << made << " times=" << (presenter && fg_problem.empty() ? now_times() : 1) << " asked=" << (presenter && fg_problem.empty() ? times : 1) << " hz=" << hz << " between=" << (times > 1 && framegen ? framegen->ms() : 0.f) << " beat=" << (beats ? beat / beats : 0) << " uneven=" << (beats ? uneven / beats : 0) << " lead=" << ticks.lead() << " lag=" << pacer.lag() << " put=" << (presenter ? presenter->shown() : 0) << " late=" << late << " delay=" << delay << " sound=" << (sound ? sound->now() * 1000 : 0) << " held=" << (sound ? sound->streams() : 0);
             say(o.str());
@@ -336,6 +340,7 @@ struct Engine {
         else if (c == "place") { std::istringstream n(line.substr(6)); n >> px >> py >> pw >> ph; }
         else if (c == "cuts") { cuts.clear(); std::istringstream n(line.substr(4)); for (double v; n >> v;) cuts.push_back(v); }
         else if (c == "video") { const int nw = std::atoi(a.c_str()), nh = std::atoi(b.c_str()); if (nw != own_w || nh != own_h) { own_w = nw; own_h = nh; dirty = true; } }
+        else if (c == "rate") { const double before = rate.interval(), f = std::atof(a.c_str()); rate.tell(f >= 5 && f <= 250 ? f : 0); slower_than(before); }
         else if (c == "sound") {
             const int pid = std::atoi(a.c_str());
             if (pid && !sound) { sound = std::make_unique<AudioHold>(); sound->aim(held / 1000); }

@@ -11,13 +11,18 @@ namespace nrv {
 class Rate {
 public:
     void reset() { *this = {}; }
-    double interval() const { return interval_; }      // ms per picture
-    double fps() const { return 1000 / interval_; }
+    double interval() const { return told_ > 0 ? told_ : interval_; }      // ms per picture
+    double fps() const { return 1000 / interval(); }
+    bool told() const { return told_ > 0; }
+    // The browser knows it; 0: it does not.
+    void tell(double fps) { told_ = fps > 0 ? 1000 / fps : 0; came_.clear(); }
     // A new picture was meant for this time, ms.
     void picture(double at) {
         const double gap = at - last_;
         const bool on = last_ > 0 && gap > 0 && gap < 250;
         last_ = at;
+        if (!on) came_.clear();
+        doubt(at);
         if (!on) { gaps_.clear(); from_ = at; steps_ = 0; return; }   // the rate stays: a pause does not change it
         gaps_.push_back(gap);
         if (gaps_.size() > 24) gaps_.pop_front();
@@ -46,6 +51,14 @@ public:
     }
 
 private:
+    // What the browser says is dropped when two seconds of pictures say something else: it may speak of another video.
+    void doubt(double at) {
+        came_.push_back(at);
+        if (told_ <= 0 || at - came_.front() < 2000) return;
+        const double real = (at - came_.front()) / double(came_.size() - 1);
+        if (real * 1.3 < told_ || real * 0.7 > told_) told_ = 0;
+        while (at - came_.front() > 2000) came_.pop_front();
+    }
     static constexpr double kWhole[] = {24, 25, 30, 50, 60};
     static int nearest(double ms) {
         int best = -1; double d = 0.03;
@@ -65,8 +78,8 @@ private:
         family_ = family; agree_ = 0; from_ = at; steps_ = 0;
         interval_ = family < 0 ? mean : 1000 / kWhole[family];
     }
-    std::deque<double> gaps_;
-    double last_ = 0, interval_ = 1000.0 / 30, from_ = 0, steps_ = 0;
+    std::deque<double> gaps_, came_;
+    double told_ = 0, last_ = 0, interval_ = 1000.0 / 30, from_ = 0, steps_ = 0;
     int family_ = -1, other_ = -1, agree_ = 0;
     bool settled_ = false;
 };
@@ -85,23 +98,30 @@ public:
     double length() const { return length_; }      // ms, 0: not known, or it varies
     double lead() const { return lead_; }
     double aim(double t) const { return length_ > 0 ? at_ + std::round((t - at_) / length_) * length_ - lead_ : t; }
-    void forget() { length_ = 0; begin(); }
+    void forget() { length_ = 0; begin(); }        // the lead stays: the desktop is the same one
     // A frame handed over at `due` was seen at `at`, with this long between two refreshes.
     void seen(double at, double length, double due) {
-        if (std::abs(length - length_) > 0.05) { lead_ = kFirst; good_ = false; std::fill(misses_, misses_ + kLeads, -1.0); begin(); }
+        if (length > 0 && std::abs(length - learnt_) > 0.05) { learnt_ = length; lead_ = kFirst; good_ = false; std::fill(misses_, misses_ + kLeads, -1.0); begin(); }
         at_ = at; length_ = length;
         if (length_ <= 0 || skip_-- > 0) return;
         skip_ = 0;
         ++landed_[std::clamp(int(std::lround((at - due - lead_) / length_)) + 1, 0, 3)];
-        if (++count_ < kBatch) return;
-        const double miss = 1 - double(*std::max_element(landed_, landed_ + 4)) / kBatch;
+        const int off = ++count_ - *std::max_element(landed_, landed_ + 4);
+        if (count_ < kBatch && off <= (good_ ? 6 : 4)) return;   // a poor lead shows soon
+        const double miss = double(off) / count_;
         const int now = int(std::lround(lead_));
         begin();
         misses_[now] = miss;
         if (miss <= (good_ ? 0.15 : 0.04)) { good_ = true; return; }   // a good one is not left for a single bad moment
         good_ = false;
         const int most = std::min(kLeads - 1, std::max(1, int(length_)));
-        for (int k = 0; k < most; ++k) if (const int next = (now - 1 + k) % most + 1; misses_[next] < 0) { lead_ = next; return; }
+        int next = 0, far = 0;                       // the one farthest from all that were tried: the poor ones lie together
+        for (int k = 1; k <= most; ++k) {
+            int near = misses_[k] < 0 ? kLeads : 0;
+            for (int j = 1; j <= most; ++j) if (misses_[j] >= 0) near = std::min(near, std::min(std::abs(k - j), most - std::abs(k - j)));   // round the refresh
+            if (near > far) { far = near; next = k; }
+        }
+        if (next) { lead_ = next; return; }
         int best = now;                              // all tried: the steadiest, and look again after a while
         for (int k = 1; k <= most; ++k) if (misses_[k] < misses_[best]) best = k;
         lead_ = best;
@@ -110,8 +130,8 @@ public:
 private:
     static constexpr int kLeads = 9, kBatch = 40;
     static constexpr double kFirst = 2;
-    void begin() { count_ = 0; skip_ = 12; std::fill(landed_, landed_ + 4, 0); }   // the next few are still on their way with the old lead
-    double at_ = 0, length_ = 0, lead_ = kFirst, misses_[kLeads] = {-1, -1, -1, -1, -1, -1, -1, -1, -1};
+    void begin() { count_ = 0; skip_ = 10; std::fill(landed_, landed_ + 4, 0); }   // the next few are still on their way with the old lead
+    double at_ = 0, length_ = 0, learnt_ = 0, lead_ = kFirst, misses_[kLeads] = {-1, -1, -1, -1, -1, -1, -1, -1, -1};
     int landed_[4] = {}, count_ = 0, skip_ = 12, rounds_ = 0;
     bool good_ = false;
 };

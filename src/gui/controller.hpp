@@ -49,7 +49,7 @@ private:
     QHash<QString, qint64> heard_;
     QHash<QString, QSize> files_;
     QByteArray buffer_;
-    QString target_, placed_, cuts_, area_, video_, sound_, status_, detail_, name_, problem_;
+    QString target_, placed_, cuts_, area_, video_, rate_, sound_, status_, detail_, name_, problem_;
     bool frames_{};          // the engine was started able to generate frames
     bool restarting_{};
     bool on_{}, ready_{}, helper_{}, paused_{}, failed_{};

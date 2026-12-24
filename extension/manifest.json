@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "NR Video helper",
-  "version": "1.0",
-  "description": "Tells the NR Video app where the video is in the page and how large it really is. Sends nothing over the network.",
+  "version": "1.1",
+  "description": "Tells the NR Video app where the video is in the page and how large it really is, and its frame rate. Sends nothing over the network.",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAwIUZmhxSnVW2/M7tYyZCg0BQ6VWc0+Ghpt9HaqO4S+Z5yhEIpq5eGd8HcFGqfQO6IUBhsXFKI4eAA+zbMWrBKwU0fdMLHbMZIro1c580fE6ktam4zRTuRB0CB5Ohseih67454MRnRdNnf6ogryDSqHd1URvUf+/ZzYP+dsxJVEoClqE3s9GgjJlKxn/3Z3vuJUSb9iiWKfvnfIn3IEr8uG5KfgPiXjKuwN60yQ3nKzXTt4qC4RUtpu6ayGL0YHGm7yph2X5LIQWazQ0IRCA4PiGPXa8k+2G1gNPEmsfof9ahhGoW7VRMFRSctXGtw0raN0XAijQW2ljAt0opPUmltwIDAQAB",
   "permissions": ["nativeMessaging"],
   "background": {"service_worker": "background.js"},

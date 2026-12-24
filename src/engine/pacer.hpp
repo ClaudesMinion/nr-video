@@ -24,14 +24,15 @@ public:
         phase_ += period_ * std::max(1.0, std::round(gap / period_));   // pictures left out, or repeated ones, take their time too
         const double off = meant - phase_;
         ++run_;
-        phase_ = std::abs(off) > period_ * 0.6 ? meant : phase_ + off * std::max(0.05, 1.0 / (run_ + 1));   // the mean at first, then a slow follow
+        phase_ = std::abs(off) > period_ * 0.6 ? meant : phase_ + off * std::max(0.02, 1.0 / (run_ + 1));   // the mean at first, then a slow follow
         // the first of them must be ready when its time comes
         const double need = ready - phase_ + period_ * (times - 1) / times + 1.0 + early;
         needs_.push_back(need);
-        if (needs_.size() > 64) needs_.erase(needs_.begin());
-        std::vector<double> n64 = needs_;   // the few worst of them do not count: one late picture is no reason to hold all others back
-        std::sort(n64.begin(), n64.end());
-        const double want = n64[n64.size() - 1 - n64.size() / 20];
+        if (needs_.size() > 200) needs_.erase(needs_.begin());
+        // Long enough to know the whole beat between video and screen: 29.97 on 165 Hz comes round only every 91 pictures.
+        std::vector<double> all = needs_;   // the few worst of them do not count: one late picture is no reason to hold all others back
+        std::sort(all.begin(), all.end());
+        const double want = all[all.size() - 1 - all.size() / 20];
         if (lag_ < 0) lag_ = want;
         else if (needs_.size() < 40) lag_ += (want - lag_) * 0.3;   // the first ones are slow and say little: follow both ways
         else lag_ += std::clamp(want - lag_, -0.15, 1.0);

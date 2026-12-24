@@ -54,6 +54,30 @@ int main() {
         std::printf("165 arrivals, %.0f new, %dx (%dx fits): read as %.3f, frames off by %.2f ms at worst %s\n", fps, times, n, rate.fps(), worst, ok ? "" : "WRONG");
         bad += !ok;
     }
+    {   // The browser says 29.97, and one picture never comes: the frames after it stay on the beat
+        nrv::Pacer q; nrv::Rate rate; rate.tell(29.97);
+        const double tick = 1000 / 165.0, gap = 1000 / 29.97; double before = 0, worst = 0, hole = 0;
+        for (int k = 0; k < 400; ++k) {
+            if (k == 300) continue;
+            const double now = std::ceil((1000 + k * gap) / tick) * tick;
+            rate.picture(now);
+            const auto r2 = q.next(now, now + 8, 2, rate.interval());
+            if (k == 301) hole = r2.front() - before;
+            else for (double x : r2) { if (k > 100) worst = std::max(worst, std::abs(x - before - gap / 2)); before = x; }   // once the beat against the screen, 91 pictures, came round
+            before = r2.back();
+        }
+        const bool ok = rate.told() && std::abs(hole - gap * 1.5) < 0.5 && worst < 0.5;
+        std::printf("told 29.97, one picture dropped: frames off by %.2f ms at worst, the hole %.2f ms %s\n", worst, hole, ok ? "" : "WRONG");
+        bad += !ok;
+    }
+    {   // The browser speaks of another video: believed for two seconds, then measured; the next word counts again
+        nrv::Rate r; double t3 = 1000; int k = 0; r.tell(60);
+        for (; k < 300 && r.told(); ++k) r.picture(t3 += 1000 / 24.0);
+        if (r.told() || std::abs(k / 24.0 - 2) > 0.2 || std::abs(r.fps() - 24) > 0.01) { ++bad; std::printf("WRONG: a contradiction was believed for %.1f s\n", k / 24.0); }
+        r.tell(24); for (int n = 0; n < 200; ++n) r.picture(t3 += 1000 / 24.0);
+        if (!r.told()) { ++bad; std::printf("WRONG: a true rate was dropped\n"); }
+        r.tell(0); if (r.told() || std::abs(r.fps() - 24) > 0.01) { ++bad; std::printf("WRONG: not back to the measured rate\n"); }
+    }
     // Which rate a run of gaps is taken for
     const auto read = [&](double lo, double hi, double want, int n = 200) {
         nrv::Rate r; double t = 1000; std::uniform_real_distribution<double> g(lo, hi);

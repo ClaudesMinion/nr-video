@@ -163,7 +163,7 @@ void Controller::page(const QByteArray& json) {
 }
 
 // What the engine has been told: a new one knows none of it.
-void Controller::forget() { target_.clear(); placed_.clear(); cuts_.clear(); area_.clear(); video_.clear(); sound_.clear(); paused_ = false; }
+void Controller::forget() { target_.clear(); placed_.clear(); cuts_.clear(); area_.clear(); video_.clear(); rate_.clear(); sound_.clear(); paused_ = false; }
 
 void Controller::drop() {
     if (target_.isEmpty()) return;
@@ -252,6 +252,7 @@ void Controller::choose() {
     if (area != area_) send(area_ = area);
     const QString v = own.isValid() ? "video " + QString::number(own.width()) + " " + QString::number(own.height()) : QString("video 0 0");
     if (v != video_) send(video_ = v);
+    if (const QString r = "rate " + QString::number(p["fps"].toDouble(), 'f', 3); r != rate_) send(rate_ = r);   // 0 without the helper
 
     QString cuts = "cuts";
     for (int i = pick + 1; i < windows_.size(); ++i) {

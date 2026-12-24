@@ -7,7 +7,7 @@ in a window, in the middle of a web page, or full screen. Games are never touche
 ## What happens to a frame
 
 1. KWin hands over the player's window (no screen recording of anything else). A browser may give the same picture on every refresh of the
-   screen: only new ones are worked on, and the video's own rate is read from them (24, 25, 30, 50, 60 and their 23.976 kind).
+   screen: only new ones are worked on, and the video's own rate is read from them unless the browser's helper knows it (24, 25, 30, 50, 60 and their 23.976 kind).
 2. The video's part of it is brought back to the video's own size.
 3. FSR 4 enlarges it beyond the size it is shown at (1.5x by default), and it is scaled down again: super resolution.
 4. One pass of [Everlit](https://github.com/ClaudesMinion/Everlit) (`libamdnr_vk`).
@@ -35,7 +35,7 @@ It needs Plasma 6, Qt 6, PipeWire, Vulkan 1.3 with `VK_EXT_descriptor_buffer`, a
 `~/dev/linux-amdnr-rdna3`, the name it had at first) and the FSR 4 library of fsr4-vk (`/opt/lichii-bin/lib/amd_fidelityfx_upscaler_vk.so`, from the Lichii package).
 
 For browsers, also load the helper: `chrome://extensions` → Developer mode → Load unpacked → `~/.local/lib/nr-video/extension`.
-It tells the app where the video is in the page and how large it really is. It sends nothing over the network. Without it the video is found by its
+It tells the app where the video is in the page, how large it really is and its frame rate. It sends nothing over the network. Without it the video is found by its
 movement, and its real size is taken from the setting "Assumed size".
 
 ## Use
