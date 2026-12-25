@@ -25,7 +25,7 @@ struct Settings {
     float super = 1.5f;              // super resolution: FSR 4 enlarges to this many times the screen's size, then it is shrunk back
     float sharpness = 0.0f;          // FSR 4's own sharpening, 0..1
     bool nr = true;
-    AmdnrPreset nr_quality = AMDNR_PRESET_BALANCED;
+    AmdnrPreset nr_quality = AMDNR_PRESET_FASTER;   // Performance; the other choice is NATIVE
     float nr_strength = 1.0f;
     bool nr_steady = true;
     uint32_t nr_spread = 1;          // 2: each run of the network takes two frames, for videos with many frames a second
@@ -46,6 +46,7 @@ public:
     Image& run(Image& in, Rect part, uint32_t out_w, uint32_t out_h, float frame_ms);
     void restart() { fresh_ = true; }                     // the next frame has nothing to do with the last
     const Timing& timing() const { return timing_; }
+    uint64_t nr_passes() const { return nr_passes_; }     // pictures NR has worked on
     const std::string& problem() const { return problem_; }   // why a part is off although asked for, or empty
     void super_size(uint32_t& w, uint32_t& h) const { w = bw_; h = bh_; }
     void source_size(uint32_t& w, uint32_t& h) const { w = sw_; h = sh_; }
@@ -73,6 +74,7 @@ private:
     VkFence fence_{};
     VkQueryPool queries_{};
     int now_{};
+    uint64_t nr_passes_{};
     bool fresh_{true}, fsr_failed_{}, nr_failed_{};
     Timing timing_;
 };

@@ -42,6 +42,7 @@ set_target_properties(nrv-catch PROPERTIES LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINA
 add_dependencies(nrv_core nrv-catch)
 
 add_executable(nrv-bench tests/bench.cpp)
+target_include_directories(nrv-bench PRIVATE src/engine)
 target_link_libraries(nrv-bench PRIVATE nrv_core)
 add_executable(fg_bench tests/fg_bench.cpp)
 target_link_libraries(fg_bench PRIVATE nrv_core)
@@ -88,6 +89,9 @@ add_test(NAME delay COMMAND delay_test)
 add_executable(pacer_test tests/pacer_test.cpp)
 target_include_directories(pacer_test PRIVATE src/engine)
 add_test(NAME pacer COMMAND pacer_test)
+add_executable(clock_test tests/clock_test.cpp)
+target_include_directories(clock_test PRIVATE src/engine)
+add_test(NAME clock COMMAND clock_test)
 
 # operates every control of the settings window
 add_executable(gui_test tests/gui_test.cpp src/gui/controller.cpp src/gui/controller.hpp icons/icons.qrc)

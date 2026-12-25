@@ -26,8 +26,14 @@ public:
         if (!on) { gaps_.clear(); from_ = at; steps_ = 0; return; }   // the rate stays: a pause does not change it
         gaps_.push_back(gap);
         if (gaps_.size() > 24) gaps_.pop_front();
-        const double mean = ordinary();
-        const int now = nearest(mean);
+        double mean = ordinary();
+        int now = nearest(mean);
+        // Chrome may give 30 a second as nine gaps of 30.3 ms and one of 60.6: nothing is missing there, all of them together are right.
+        if (now < 0) {
+            double all = 0; for (double g : gaps_) all += g;
+            all /= double(gaps_.size());
+            if (const int k = nearest(all); k >= 0) { now = k; mean = all; }
+        }
         if (gaps_.size() < 12 && !settled_) { if (gaps_.size() >= 4) interval_ = mean; return; }
         if (!settled_) { settled_ = true; take(now, mean, at); return; }
         if (now != family_) {

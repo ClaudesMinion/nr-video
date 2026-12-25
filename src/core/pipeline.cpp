@@ -223,7 +223,7 @@ Image& Pipeline::run(Image& in, Rect part, uint32_t ow, uint32_t oh, float frame
         if (const auto r = amdnr_record_dispatch(nr_, cmd, &f); r != AMDNR_OK) {
             problem_ = std::string("NR stopped: ") + amdnr_last_error(nr_);
             nr_failed_ = true;
-        }
+        } else ++nr_passes_;
         barrier(cmd);
     }
     if (set_.compare > 0) {

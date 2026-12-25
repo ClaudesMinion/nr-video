@@ -21,10 +21,10 @@ public:
         const bool fresh = last_ == 0 || gap > 250 || gap <= 0;
         last_ = meant; period_ = period;
         if (fresh) { run_ = 0; phase_ = meant; return {ready}; }
-        phase_ += period_ * std::max(1.0, std::round(gap / period_));   // pictures left out, or repeated ones, take their time too
+        phase_ += period_ * std::max(1.0, std::round((meant - phase_) / period_));   // pictures left out take their time too
         const double off = meant - phase_;
         ++run_;
-        phase_ = std::abs(off) > period_ * 0.6 ? meant : phase_ + off * std::max(0.02, 1.0 / (run_ + 1));   // the mean at first, then a slow follow
+        phase_ = std::abs(off) > period_ * 1.2 ? meant : phase_ + off * std::max(0.02, 1.0 / (run_ + 1));   // the mean at first, then a slow follow
         // the first of them must be ready when its time comes
         const double need = ready - phase_ + period_ * (times - 1) / times + 1.0 + early;
         needs_.push_back(need);

@@ -1,7 +1,7 @@
 #include <filesystem>
 // nr-video-engine: captures one full-screen window, enhances it, shows it on top. Driven by lines on standard input:
-//   set <name> <value>      upscaler fsr4|spatial|off, super 1..2 or auto, video <rows> (0: as shown), sharpness, nr 0|1, quality 1..5,
-//                           strength, steady 0|1, compare 0..1, frames 1|2|3 (times the video's own; more than 1 needs --frames at the start),
+//   set <name> <value>      upscaler fsr4|spatial|off, super 1..2 or auto, video <rows> (0: as shown), sharpness, nr 0|1, quality 1 (native) | 6 (performance),
+//                           strength, steady 0|1, quiet 0|1 (the GPU no faster than the video needs), compare 0..1, frames 1|2|3 (times the video's own; more than 1 needs --frames at the start),
 //                           hdr 0|1, peak <nits>, paper <nits>
 //   show <window uuid> <output name>     hide     quit     shot <file.ppm>
 //   place <x> <y> <w> <h>                where the window is on its output, desktop units
@@ -13,10 +13,12 @@
 //   video <w> <h>                        the video's own size when it is known; 0 0: not
 //   rate <fps>                           the video's frame rate when the browser knows it; 0: read it from the pictures
 //   sound <pid>                          hold the sound of this program back by the picture's delay; 0: none
+//   game 0|1                             a game is running: the GPU's clock is left alone
 //   pause 0|1                            clear the overlay, while the window is being moved
-// and answers with lines: ready, hdr 0|1 (whether a screen has it switched on), state idle|starting|on, stats ..., problem ..., error ...
+// and answers with lines: ready, hdr 0|1 (whether a screen has it switched on), quiet 0|1 (whether the GPU's clock can be set), state idle|starting|on, stats ..., problem ..., error ...
 #include "audio.hpp"
 #include "capture.hpp"
+#include "clock.hpp"
 #include "finder.hpp"
 #include "overlay.hpp"
 #include "pacer.hpp"
@@ -37,6 +39,7 @@
 using namespace nrv;
 using Clock = std::chrono::steady_clock;
 
+static volatile std::sig_atomic_t g_quit = 0;
 static void say(const std::string& s) { std::cout << s << '\n' << std::flush; }
 
 struct Engine {
@@ -86,6 +89,10 @@ struct Engine {
     Clock::time_point settled{};   // when the video's new size counts as final
     bool waiting = false;
     int shown = 0, seen = 0, late = 0, steady = 0;
+    std::unique_ptr<GpuClock> clock;
+    QuietPace quiet;
+    bool want_quiet = false, game = false;
+    uint64_t passes = 0;                      // of NR, when this video started
     bool want_hdr = false; float peak = 600, paper = 203;
 
     void tell_hdr() { overlay->hdr(want_hdr && wl.hdr(output), paper, peak, set.compare); }
@@ -109,7 +116,14 @@ struct Engine {
         stream.ended = [this](std::string e) { if (!e.empty()) say("error KWin: " + e); hide(); };
         say("ready");
         say(wl.hdr() ? "hdr 1" : "hdr 0");
+        VkPhysicalDeviceProperties about; vkGetPhysicalDeviceProperties(gpu.physical, &about);
+        clock = std::make_unique<GpuClock>(about.deviceID);
+        say(clock->usable() ? "quiet 1" : "quiet 0");
+        restless();
     }
+    // The work is another now: from the full clock down again.
+    void restless() { clock->release(); quiet.reset(clock->most(), clock->least()); }
+    void hush() { if (want_quiet && !game && !blank && !quiet.full()) clock->cap(quiet.clock()); }
     // Nothing more comes from the other thread. again: the next picture has nothing to do with the last.
     void still(bool again) {
         if (!presenter) return;
@@ -122,7 +136,7 @@ struct Engine {
         capture->stop();
         stream.close();
         overlay->hide();
-        on = false; blank = true; delay = -1; hold(0);
+        on = false; blank = true; delay = -1; hold(0); restless();
         say("state idle");
     }
     void hold(double ms) { if (ms != held) { held = ms; if (sound) sound->aim(ms / 1000); } }
@@ -142,13 +156,14 @@ struct Engine {
         last_frame = last_new = {}; resting = true; repeats = 0; shown = seen = late = steady = made = 0; worst = 0;
         if (auto_super) set.super = super_wanted;
         set.nr_spread = 1; warm = 0; waiting = false; part_w = part_h = 0;
+        passes = pipe->nr_passes();
         dirty = true;
         stream.open(wl, uuid);
         say("state starting");
     }
     // Automatic super resolution: as large as the video's own frame rate leaves time for.
     void pace() {
-        if (!auto_super || ++steady < 45) return;
+        if (!auto_super || clock->capped() || ++steady < 45) return;   // first the full clock, then less work
         steady = 0;
         const float room = float(rate.interval()) * 0.85f;
         static const float steps[] = {1.0f, 1.25f, 1.5f};
@@ -219,6 +234,7 @@ struct Engine {
         if (!again) {
             const double before = rate.interval();
             if (last_frame != Clock::time_point{} && t0 - last_frame > std::chrono::seconds(1)) pipe->restart();
+            if (!clock->capped()) hush();     // it had been paused
             last_frame = last_new = t0; resting = false; ++seen;
             rate.picture(meant > 0 ? double(meant) * 1e-6 : since(t0));
             slower_than(before);
@@ -241,7 +257,7 @@ struct Engine {
                 else s.upscaler = Upscaler::Off;
             }
             pipe->set(s);
-            dirty = false; warm = 0;
+            dirty = false; warm = 0; restless();
         }
         Image& out = pipe->run(*in, r, ow, oh, interval);
         drawn = &out;
@@ -253,6 +269,7 @@ struct Engine {
         if (!shot.empty()) { save(out); shot.clear(); }
         const float ms = std::chrono::duration<float, std::milli>(Clock::now() - t0).count();
         if (++warm > 3) { cost += (ms - cost) * 0.1f; worst = std::max(worst, ms); late += ms > interval; } else cost = ms;
+        if (want_quiet && !game && !again && warm > 15 && clock->usable() && quiet.picture(ms, interval)) { if (quiet.full()) clock->release(); else hush(); cost = ms; steady = 0; }
         if (!on) { on = true; say("state on"); }
         std::string p = pipe->problem();
         if (times > 1 && !fg_problem.empty()) p += (p.empty() ? "" : ". ") + fg_problem;
@@ -267,7 +284,7 @@ struct Engine {
             o.precision(1); o << std::fixed;
             o << "stats fps=" << rate.fps() << " rate=" << (rate.told() ? "browser" : "measured") << " repeats=" << repeats << " total=" << cost << " worst=" << worst << " prepare=" << t.prepare << " upscale=" << t.upscale << " nr=" << t.nr
               << " source=" << sw << "x" << sh << " super=" << bw << "x" << bh << " video=" << ow << "x" << oh << "+" << int(r.x) << "+" << int(r.y) << " captured=" << w << "x" << h
-              << " spread=" << set.nr_spread << " enlarged=" << enlarged << " seen=" << seen << " shown=" << shown << " made=" << made << " hdr=" << overlay->in_hdr() << " times=" << (presenter && fg_problem.empty() ? now_times() : 1) << " asked=" << (presenter && fg_problem.empty() ? times : 1) << " hz=" << hz << " between=" << (times > 1 && framegen ? framegen->ms() : 0.f) << " beat=" << (beats ? beat / beats : 0) << " uneven=" << (beats ? uneven / beats : 0) << " lead=" << ticks.lead() << " lag=" << pacer.lag() << " put=" << (presenter ? presenter->shown() : 0) << " late=" << late << " delay=" << delay << " sound=" << (sound ? sound->now() * 1000 : 0) << " held=" << (sound ? sound->streams() : 0);
+              << " spread=" << set.nr_spread << " passes=" << pipe->nr_passes() - passes << " clock=" << clock->capped() << " enlarged=" << enlarged << " seen=" << seen << " shown=" << shown << " made=" << made << " hdr=" << overlay->in_hdr() << " times=" << (presenter && fg_problem.empty() ? now_times() : 1) << " asked=" << (presenter && fg_problem.empty() ? times : 1) << " hz=" << hz << " between=" << (times > 1 && framegen ? framegen->ms() : 0.f) << " beat=" << (beats ? beat / beats : 0) << " uneven=" << (beats ? uneven / beats : 0) << " lead=" << ticks.lead() << " lag=" << pacer.lag() << " put=" << (presenter ? presenter->shown() : 0) << " late=" << late << " delay=" << delay << " sound=" << (sound ? sound->now() * 1000 : 0) << " held=" << (sound ? sound->streams() : 0);
             say(o.str());
             worst = 0; beat = uneven = 0; beats = repeats = 0;
         }
@@ -306,7 +323,7 @@ struct Engine {
     void clear() {
         still(true);
         if (!blank && overlay->ready()) overlay->present(nullptr, 0, 0, {0, 0, 0, 0}, {});
-        blank = true;
+        blank = true; clock->release();
     }
     void save(Image& i) {
         Buffer b = gpu.buffer(VkDeviceSize(i.w) * i.h * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
@@ -350,6 +367,7 @@ struct Engine {
             if (pid && !sound) { sound = std::make_unique<AudioHold>(); sound->aim(held / 1000); }
             if (sound) sound->follow(pid);
         }
+        else if (c == "game") { game = a == "1"; restless(); }
         else if (c == "pause") { paused = a == "1"; if (paused) clear(); }
         else if (c == "area") {
             const auto was = area;
@@ -366,8 +384,9 @@ struct Engine {
             else if (a == "video") video_rows = std::max(0, std::atoi(b.c_str()));
             else if (a == "sharpness") set.sharpness = num(0, 1);
             else if (a == "nr") set.nr = b == "1", steady = 0;
-            else if (a == "quality") set.nr_quality = AmdnrPreset(std::clamp(std::atoi(b.c_str()), 1, 5)), steady = 0;
+            else if (a == "quality") set.nr_quality = b == "1" ? AMDNR_PRESET_NATIVE : AMDNR_PRESET_FASTER, steady = 0;
             else if (a == "strength") set.nr_strength = num(0, 1);
+            else if (a == "quiet") { want_quiet = b == "1"; restless(); }
             else if (a == "steady") set.nr_steady = b == "1";
             else if (a == "compare") { set.compare = num(0, 1); tell_hdr(); }
             else if (a == "hdr") { want_hdr = b == "1"; tell_hdr(); }
@@ -388,8 +407,12 @@ struct Engine {
                 const int left = std::max(0, int(std::chrono::duration_cast<std::chrono::milliseconds>(last_new + std::chrono::milliseconds(250) - Clock::now()).count()) + 1);
                 wait = wait < 0 ? left : std::min(wait, left);
             }
+            if (clock->capped()) {                     // no new picture for a second: paused, the clock goes back
+                const int left = std::max(0, int(std::chrono::duration_cast<std::chrono::milliseconds>(last_new + std::chrono::seconds(1) - Clock::now()).count()) + 1);
+                wait = wait < 0 ? left : std::min(wait, left);
+            }
             const int events = ::poll(p, 3, wait);
-            if (events < 0) { wl_display_cancel_read(wl.display); if (errno == EINTR) continue; return; }
+            if (events < 0) { wl_display_cancel_read(wl.display); if (errno == EINTR && !g_quit) continue; return; }
             if (p[0].revents & POLLIN) wl_display_read_events(wl.display); else wl_display_cancel_read(wl.display);
             if (p[0].revents & (POLLHUP | POLLERR)) return;
             if (wl_display_dispatch_pending(wl.display) < 0) return;
@@ -404,6 +427,7 @@ struct Engine {
             if (wl.look()) { say(wl.hdr() ? "hdr 1" : "hdr 0"); tell_hdr(); dirty = true; }   // switched in the display settings
             if (overlay->closed) { overlay->closed = false; hide(); }
             if (presenter && !resting && Clock::now() - last_new > std::chrono::milliseconds(250)) { resting = true; still(true); }
+            if (clock->capped() && Clock::now() - last_new > std::chrono::seconds(1)) clock->release();
             if (capture->running()) { frame(); if (waiting && Clock::now() >= settled) frame(true); }
         }
     }
@@ -418,12 +442,17 @@ int main(int argc, char** argv) {
         std::filesystem::current_path(dir, e);
     }
     std::signal(SIGPIPE, SIG_IGN);
+    setenv("EVERLIT_DISABLE", "1", 1);   // Everlit's layer for games: here NR runs in the pipeline, once per picture of the video, never on LSFG's
+    if (argc > 1 && std::string(argv[1]) == "--restore-clock") { GpuClock c; return 0; }   // after a crash
+    struct sigaction end{}; end.sa_handler = [](int) { g_quit = 1; };                         // no SA_RESTART: poll has to come back
+    sigaction(SIGTERM, &end, nullptr); sigaction(SIGINT, &end, nullptr);
     int result = 0;
     {
         Engine e;
         for (int i = 1; i < argc; ++i) if (std::string(argv[i]) == "--frames") e.may_generate = true;
         try { e.begin(); e.loop(); }
         catch (const std::exception& x) { say(std::string("error ") + x.what()); result = 1; }
+        e.clock.reset();
         // in this order: each needs the ones after it
         e.presenter.reset();
         if (e.gpu.device) vkQueueWaitIdle(e.gpu.queue);

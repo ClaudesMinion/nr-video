@@ -109,17 +109,20 @@ public:
         section("NEURAL RENDERING");
         auto* nr = toggle("nr");
         row("Neural rendering", nr, "One pass of neural rendering on the video.");
-        needNr_ << row("Quality", pills("quality", {{"Fastest", 5}, {"Fast", 4}, {"Balanced", 3}, {"High", 2}, {"Native", 1}}));
+        needNr_ << row("Quality", quality_ = pills("quality", {{"Performance", 6}, {"Native", 1}}),
+            "Performance: a smaller network picture, much less work.\nNative: every pixel, about five times the work.");
         needNr_ << row("Strength", slider("strength"));
         needNr_ << row("Steady lighting", toggle("steady"), "Less flicker.");
         connect(nr, &QAbstractButton::toggled, this, &Window::dim);
 
         section("FRAME GENERATION");
-        row("LSFG", pills("frames", {{"Off", 1}, {"2×", 2}, {"3×", 3}}),
+        row("LSFG", frames_ = pills("frames", {{"Off", 1}, {"2×", 2}, {"3×", 3}}),
             "Lossless Scaling makes frames in between: 30 a second become 60 or 90.\nThe picture comes a little later for it; the sound is held back to match.\nNeeds Lossless Scaling from Steam and lsfg-vk 2.");
 
         section("PLAYBACK");
         row("Sound in step", toggle("sound"), "Holds the sound back by the picture's delay.\nMeasured all the time and adjusted over four seconds.\nIn a browser it applies to the sound of all its tabs.");
+        quiet_ = row("Quiet", toggle("quiet"));
+        connect(quiet_->findChild<QAbstractButton*>(), &QAbstractButton::toggled, this, &Window::dim);
         row("Compare", slider("compare"), "Left of the line: the player's own picture.");
 
         section("HDR");
@@ -193,6 +196,7 @@ private:
             b->setChecked(v.toString() == c_.value(key).toString());
             g->addButton(b); l->addWidget(b, 1);
             const QVariant value = v;
+            b->setProperty("value", v);
             connect(b, &QPushButton::clicked, this, [this, key, value] { c_.setValue(key, value); });
         }
         return w;
@@ -227,6 +231,14 @@ private:
     }
     void dim() {
         for (auto* w : needNr_) w->setEnabled(c_.value("nr").toBool());
+        for (auto [w, key, out] : {std::tuple{quality_, "quality", 1}, {frames_, "frames", 3}})   // out of reach with Quiet; the own choice comes back after it
+            for (auto* b : w->findChildren<QPushButton*>("pill")) {
+                const int v = b->property("value").toInt();
+                b->setEnabled(!(c_.quiet() && v == out) && (w != quality_ || c_.value("nr").toBool()));
+                if (v == c_.used(key).toInt()) b->setChecked(true);
+            }
+        quiet_->setEnabled(c_.quietOffered());
+        quiet_->setToolTip(c_.quietOffered() ? "Runs the GPU no faster than the video needs: less heat, slower fans.\nNR stays at Performance and LSFG at 2× or less.\nIts own clock comes back when the video stops, or while a game runs." : "Needs permission to set the GPU's clock (the Legion app's installer gives it)");
         const bool can = c_.hdrOffered();
         hdr_->setEnabled(can);
         hdr_->setToolTip(can ? "Shows SDR video in HDR" : "Turn on HDR in the display settings");
@@ -247,7 +259,7 @@ private:
     QLabel *status_, *detail_, *helper_;
     Switch* power_;
     QList<QWidget*> needNr_, needHdr_;
-    QWidget* hdr_;
+    QWidget *hdr_, *quiet_, *quality_, *frames_;
     QMenu menu_;
     QAction* toggle_;
     QSystemTrayIcon tray_;

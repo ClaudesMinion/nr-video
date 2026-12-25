@@ -15,10 +15,10 @@
 #include <cstdio>
 
 static const QHash<QString, QVariant> kDefaults = {
-    {"upscaler", "fsr4"}, {"super", "auto"}, {"video", 1080}, {"sharpness", 0.0}, {"nr", true}, {"quality", 4}, {"strength", 1.0}, {"steady", true}, {"compare", 0.0}, {"sound", true}, {"frames", 1}, {"hdr", false}, {"peak", 600}, {"paper", 203},
+    {"upscaler", "fsr4"}, {"super", "auto"}, {"video", 1080}, {"sharpness", 0.0}, {"nr", true}, {"quality", 6}, {"strength", 1.0}, {"steady", true}, {"compare", 0.0}, {"sound", true}, {"frames", 1}, {"quiet", true}, {"hdr", false}, {"peak", 600}, {"paper", 203},
     {"browsers", QStringList{"google-chrome", "chromium", "chromium-browser", "brave-browser", "microsoft-edge", "vivaldi-stable", "firefox", "librewolf", "zen"}},
     {"players", QStringList{"mpv", "vlc", "org.kde.haruna", "haruna", "org.kde.dragonplayer", "dragonplayer", "io.github.celluloid_player.celluloid", "smplayer", "mpc-qt", "org.gnome.totem", "org.gnome.showtime", "com.github.rafostar.clapper"}}};
-static const QStringList kEngineKeys = {"upscaler", "super", "video", "sharpness", "nr", "quality", "strength", "steady", "compare", "frames", "hdr", "peak", "paper"};
+static const QStringList kEngineKeys = {"upscaler", "super", "video", "sharpness", "nr", "quality", "strength", "steady", "compare", "frames", "quiet", "hdr", "peak", "paper"};
 
 static QString runtimeDir() { return QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation); }
 
@@ -41,6 +41,7 @@ Controller::Controller(QObject* parent) : QObject(parent), settings_("nr-video",
     });
     connect(&engine_, &QProcess::finished, this, [this] {
         ready_ = false; forget();
+        if (engine_.exitStatus() == QProcess::CrashExit) QProcess::startDetached(engine_.program(), {"--restore-clock"});   // the GPU's own clock again
         if (!on_ || restarting_) return;
         if (!failed_ && ++crashes_ <= 3) { say("The engine stopped, starting it again"); startEngine(); }
         else { on_ = false; loadScript(false); if (!failed_) say("Error", "The engine keeps stopping"); Q_EMIT changed(); }
@@ -53,7 +54,18 @@ Controller::Controller(QObject* parent) : QObject(parent), settings_("nr-video",
 
 Controller::~Controller() { if (on_) { on_ = false; loadScript(false); } stopEngine(); }
 
-QVariant Controller::value(const QString& k) const { return settings_.value(k, kDefaults.value(k)); }
+QVariant Controller::value(const QString& k) const {
+    const QVariant v = settings_.value(k, kDefaults.value(k));
+    if (k == "quality" && v.toInt() != 1) return 6;   // Performance, also for the modes there used to be
+    return v;
+}
+
+QVariant Controller::used(const QString& k) const {
+    const QVariant v = value(k);
+    if (quiet() && k == "quality") return 6;
+    if (quiet() && k == "frames") return std::min(2, v.toInt());
+    return v;
+}
 
 void Controller::setValue(const QString& k, const QVariant& v) {
     if (value(k) == v) return;
@@ -68,8 +80,8 @@ void Controller::setValue(const QString& k, const QVariant& v) {
 
 void Controller::sendSettings() {
     for (const auto& k : kEngineKeys) {
-        const QVariant v = value(k);
-        const bool flag = k == "nr" || k == "steady" || k == "hdr";
+        const QVariant v = used(k);
+        const bool flag = k == "nr" || k == "steady" || k == "hdr" || k == "quiet";
         send("set " + k + " " + (flag ? QString(v.toBool() ? "1" : "0") : v.toString()));
     }
 }
@@ -124,6 +136,7 @@ void Controller::line(const QString& l) {
     if (log) std::fprintf(stderr, "%s\n", qUtf8Printable(l));
     if (l == "ready") { ready_ = true; sendSettings(); say("Waiting for a video"); choose(); }
     else if (l.startsWith("hdr ")) { hdr_ = l.mid(4) == "1"; Q_EMIT changed(); }
+    else if (l.startsWith("quiet ")) { quiet_ = l.mid(6) == "1"; if (ready_) sendSettings(); Q_EMIT changed(); }
     else if (l.startsWith("error ")) { failed_ = true; say("Error", l.mid(6)); }
     else if (l.startsWith("problem ")) { problem_ = l.mid(8); if (!problem_.isEmpty()) say("Problem", problem_); }
     else if (l.startsWith("stats ")) {
@@ -140,7 +153,7 @@ void Controller::line(const QString& l) {
         const QString fps = QString::number(qRound(v["fps"].toDouble())) + (times > 1 ? " → " + QString::number(qRound(v["fps"].toDouble() * times)) : QString());
         const QString less = v["asked"].toInt() > times && problem_.isEmpty() ? QString("  ·  %1× is more than %2 Hz shows").arg(v["asked"], QString::number(qRound(v["hz"].toDouble()))) : QString();
         if (!problem_.isEmpty()) path = problem_;
-        say("Enhancing " + name_, path + "\n" + fps + " fps" + less + "  ·  " + v["total"] + " ms" + (v["held"].toInt() ? "  ·  sound +" + QString::number(qRound(v["sound"].toDouble())) + " ms" : QString()));
+        say("Enhancing " + name_, path + "\n" + fps + " fps" + less + "  ·  " + v["total"] + " ms" + (v["clock"].toInt() ? "  ·  GPU " + v["clock"] + " MHz" : QString()) + (v["held"].toInt() ? "  ·  sound +" + QString::number(qRound(v["sound"].toDouble())) + " ms" : QString()));
         choose();
     }
 }
@@ -164,7 +177,7 @@ void Controller::page(const QByteArray& json) {
 }
 
 // What the engine has been told: a new one knows none of it.
-void Controller::forget() { target_.clear(); placed_.clear(); cuts_.clear(); area_.clear(); video_.clear(); rate_.clear(); sound_.clear(); paused_ = false; }
+void Controller::forget() { target_.clear(); placed_.clear(); cuts_.clear(); area_.clear(); video_.clear(); rate_.clear(); game_.clear(); sound_.clear(); paused_ = false; }
 
 void Controller::drop() {
     if (target_.isEmpty()) return;
@@ -231,6 +244,14 @@ void Controller::choose() {
     }
     const auto num = [](const QJsonObject& o, const char* k) { return QString::number(o[k].toDouble(), 'f', 3); };
     if (const QString p = "place " + num(w, "x") + " " + num(w, "y") + " " + num(w, "w") + " " + num(w, "h"); p != placed_) send(placed_ = p);
+    // A game needs the GPU's full clock: Proton's and Wine's windows, or anything else that fills the screen in front
+    bool game = false;
+    for (const auto& i : windows_) {
+        const auto o = i.toObject(); const QString k = o["cls"].toString().toLower();
+        if (!o["shown"].toBool() || !o["normal"].toBool() || browsers.contains(k) || players.contains(k)) continue;
+        game |= k.startsWith("steam_app_") || k.endsWith(".exe") || k == "gamescope" || (o["full"].toBool() && o["active"].toBool());
+    }
+    if (const QString g = game ? "game 1" : "game 0"; g != game_) send(game_ = g);
     // while it is being dragged the overlay would trail behind
     if (const bool m = w["moving"].toBool(); m != paused_) { paused_ = m; send(m ? "pause 1" : "pause 0"); }
 

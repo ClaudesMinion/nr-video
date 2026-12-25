@@ -1,10 +1,13 @@
 // nrv-bench: a clip through the pipeline without a window, scored against its own original.
 //   nrv-bench clip --out 2560x1440 --src 1280x720 [--up off|fsr4|spatial] [--nr fast|balanced|...] [--frames N] [--start S]
 //             [--sharp X] [--crf N] [--dump K file.ppm] [--height H]
+//   nrv-bench clip ... --play FPS [--quiet 1]   instead: at the speed of a video for --seconds 10, then the power, read once at the end
 // The clip is shrunk to --src (with --crf also compressed at that size), stretched to --out bilinearly as a player would, and given
 // to the pipeline. The score is against the clip shrunk to --out: PSNR and SSIM on brightness, "player" being the stretched picture itself.
+#include "clock.hpp"
 #include "pipeline.hpp"
 #include <chrono>
+#include <thread>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -61,7 +64,7 @@ int main(int argc, char** argv) try {
         st.sharpness = float(atof(arg("--sharp", "0").c_str()));
         st.compare = float(atof(arg("--compare", "0").c_str()));
         st.nr = nr != "off";
-        st.nr_quality = nr == "native" ? AMDNR_PRESET_NATIVE : nr == "high" ? AMDNR_PRESET_HIGH : nr == "fast" ? AMDNR_PRESET_FAST : nr == "fastest" ? AMDNR_PRESET_FASTEST : AMDNR_PRESET_BALANCED;
+        st.nr_quality = nr == "native" ? AMDNR_PRESET_NATIVE : nr == "high" ? AMDNR_PRESET_HIGH : nr == "fast" ? AMDNR_PRESET_FAST : nr == "fastest" ? AMDNR_PRESET_FASTEST : nr == "performance" ? AMDNR_PRESET_FASTER : AMDNR_PRESET_BALANCED;
         pipe.set(st);
         const size_t bytes = size_t(ow) * oh * 4;
         std::vector<uint8_t> want(bytes), got(bytes), out(bytes);
@@ -78,6 +81,41 @@ int main(int argc, char** argv) try {
             NRV_CHECK(vkQueueSubmit(gpu.queue, 1, &si, nullptr)); NRV_CHECK(vkQueueWaitIdle(gpu.queue));
         };
         VkBufferImageCopy bc{}; bc.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}; bc.imageExtent = {uint32_t(ow), uint32_t(oh), 1};
+        if (const double fps = atof(arg("--play", "0").c_str()); fps > 0) {
+            std::vector<Image> film;
+            while (int(film.size()) < frames && fread(got.data(), 1, bytes, src) == bytes) {
+                film.push_back(gpu.image(ow, oh, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT));
+                Image& f = film.back(); std::memcpy(staging.mapped, got.data(), bytes);
+                once([&] { to_layout(cmd, f, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL); vkCmdCopyBufferToImage(cmd, staging.handle, f.handle, f.layout, 1, &bc); to_layout(cmd, f, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL); });
+            }
+            {
+                GpuClock clock; QuietPace pace; pace.reset(clock.most(), clock.least());
+                const bool quiet = arg("--quiet", "0") == "1";
+                using T = std::chrono::steady_clock;
+                const double gap = 1000 / fps; const int n = int(atof(arg("--seconds", "10").c_str()) * fps);
+                double sum = 0; int late = 0, m = 0; auto next = T::now();
+                for (int k = 0; k < n; ++k) {
+                    const auto t = T::now();
+                    pipe.run(film[size_t(k) % film.size()], {0, 0, float(ow), float(oh)}, uint32_t(ow), uint32_t(oh), float(gap));
+                    const double ms = std::chrono::duration<double, std::milli>(T::now() - t).count();
+                    if (quiet && k > 15 && pace.picture(ms, gap)) { if (pace.full()) clock.release(); else clock.cap(pace.clock()); }
+                    if (k >= n / 2) { sum += ms; ++m; late += ms > gap; }
+                    next += std::chrono::duration_cast<T::duration>(std::chrono::duration<double, std::milli>(gap));
+                    if (k == 5) next = T::now();      // the first ones build things
+                    if (k + 1 < n) std::this_thread::sleep_until(next);
+                }
+                double watts = 0, mhz = 0;
+                std::error_code e;
+                for (int c = 0; c < 8; ++c) for (auto& h : std::filesystem::directory_iterator("/sys/class/drm/card" + std::to_string(c) + "/device/hwmon", e)) {
+                    std::ifstream(h.path() / "power1_average") >> watts; std::ifstream(h.path() / "freq1_input") >> mhz; }
+                std::printf("%-12s %.0f fps %s | %.1f W, GPU %.0f MHz, cap %d | %.1f ms per picture, %d late of %d\n", nr.c_str(), fps, quiet ? "Quiet" : "full ", watts / 1e6, mhz / 1e6, clock.capped(), sum / m, late, m);
+            }
+            vkQueueWaitIdle(gpu.queue);
+            for (auto& f : film) gpu.free(f);
+            gpu.free(frame); gpu.free(staging); vkDestroyCommandPool(gpu.device, pool, nullptr);
+            pclose(ref); pclose(src);
+            return 0;
+        }
         for (int k = 0; k < frames; ++k) {
             if (fread(want.data(), 1, bytes, ref) != bytes || fread(got.data(), 1, bytes, src) != bytes) break;
             std::memcpy(staging.mapped, got.data(), bytes);

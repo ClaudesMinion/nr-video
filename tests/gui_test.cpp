@@ -46,8 +46,10 @@ int main(int argc, char** argv) {
     pills("Method", "upscaler", {"fsr4", "spatial", "off"});
     pills("Super resolution", "super", {"auto", "1", "1.25", "1.5", "2"});
     pills("Assumed size", "video", {"480", "720", "1080", "1440", "2160"});
+    expect(c.value("quiet").toBool(), "Quiet is on by default");
+    row("Quiet")->findChild<QAbstractButton*>()->click();
     pills("LSFG", "frames", {"1", "2", "3"});
-    pills("Quality", "quality", {"5", "4", "3", "2", "1"});
+    pills("Quality", "quality", {"6", "1"});
     flip("Neural rendering", "nr"); flip("Steady lighting", "steady"); flip("Sound in step", "sound");
     slide("Sharpening", "sharpness"); slide("Strength", "strength"); slide("Compare", "compare");
     if (auto* r = row("Neural rendering")) {   // without NR its settings are out of reach
@@ -56,6 +58,25 @@ int main(int argc, char** argv) {
         expect(row("Quality")->isEnabled(), "quality usable with NR");
         b->click(); expect(!row("Quality")->isEnabled() && !row("Strength")->isEnabled(), "quality greyed out without NR");
     }
+    for (int old : {5, 4, 3, 2, 6}) { c.setValue("quality", old); expect(c.value("quality").toInt() == 6, "an old mode becomes Performance"); }
+    {   // Quiet holds two of them down, and gives the own choice back
+        const auto pill = [&](const char* r, const QString& t) -> QPushButton* { for (auto* b : row(r)->findChildren<QPushButton*>("pill")) if (b->text() == t) return b; return nullptr; };
+        auto* q = row("Quiet")->findChild<QAbstractButton*>();
+        if (auto* n = row("Neural rendering")->findChild<QAbstractButton*>(); !n->isChecked()) n->click();
+        if (q->isChecked()) q->click();
+        pill("Quality", "Native")->click(); pill("LSFG", "3×")->click();
+        expect(c.used("quality").toInt() == 1 && c.used("frames").toInt() == 3, "Native and 3x without Quiet");
+        q->click();
+        expect(c.used("quality").toInt() == 6 && c.used("frames").toInt() == 2, "Performance and 2x with Quiet");
+        expect(pill("Quality", "Performance")->isChecked() && !pill("Quality", "Native")->isEnabled() && pill("LSFG", "2×")->isChecked() && !pill("LSFG", "3×")->isEnabled(), "the window shows it");
+        pill("LSFG", "Off")->click(); expect(c.used("frames").toInt() == 1, "LSFG off stays off"); 
+        pill("LSFG", "2×")->click(); expect(c.used("frames").toInt() == 2 && pill("LSFG", "2×")->isEnabled(), "2x usable");
+        c.setValue("frames", 3); q->click();
+        expect(c.used("quality").toInt() == 1 && c.used("frames").toInt() == 3 && pill("Quality", "Native")->isChecked() && pill("LSFG", "3×")->isChecked() && pill("LSFG", "3×")->isEnabled(), "the own choice is back");
+        c.setValue("quality", 6);
+    }
+    flip("Quiet", "quiet");
+    c.line("quiet 0"); expect(!row("Quiet")->isEnabled(), "Quiet greyed without permission"); c.line("quiet 1"); expect(row("Quiet")->isEnabled(), "Quiet usable again");
     flip("Auto HDR", "hdr");
     expect(c.value("peak").toInt() == 600 && c.value("paper").toInt() == 203 && !c.value("hdr").toBool(), "HDR defaults");
     if (auto *r = row("Auto HDR"), *peak = row("Peak"), *paper = row("Paper white"); r && peak && paper) {

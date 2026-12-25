@@ -78,6 +78,17 @@ int main() {
         if (!r.told()) { ++bad; std::printf("WRONG: a true rate was dropped\n"); }
         r.tell(0); if (r.told() || std::abs(r.fps() - 24) > 0.01) { ++bad; std::printf("WRONG: not back to the measured rate\n"); }
     }
+    for (int times : {1, 2}) {   // Chrome on 165 Hz without a helper: nine gaps of 5 refreshes, then one of 10. Still an even 30
+        nrv::Pacer q; nrv::Rate rate; const double tick = 1000 / 165.0; double now = 1000, before = 0, worst = 0; bool exact = true;
+        for (int k = 1; k < 600; ++k) {
+            now += (k % 10 ? 5 : 10) * tick; rate.picture(now);
+            if (k > 40 && std::abs(rate.fps() - 30) > 0.05) exact = false;
+            for (double x : q.next(now, now + 8, times, rate.interval())) { if (k > 220) worst = std::max(worst, std::abs(x - before - 1000 / 30.0 / times)); before = x; }
+        }
+        const bool ok = exact && worst < 1;
+        std::printf("nine short gaps and a double one, %dx: read as %.3f, frames off by %.2f ms at worst %s\n", times, rate.fps(), worst, ok ? "" : "WRONG");
+        bad += !ok;
+    }
     // Which rate a run of gaps is taken for
     const auto read = [&](double lo, double hi, double want, int n = 200) {
         nrv::Rate r; double t = 1000; std::uniform_real_distribution<double> g(lo, hi);

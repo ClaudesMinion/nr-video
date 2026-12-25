@@ -16,6 +16,13 @@ in a window, in the middle of a web page, or full screen. Games are never touche
 
 A video that is already as large as its place on the screen goes through the same steps, with FSR's sharpening added: without it, this would soften the picture.
 
+**NR quality.** Performance (a smaller network picture) or Native (every pixel, about five times the work). NR works once on each picture of the video,
+never on the frames LSFG makes.
+
+**Quiet.** On by default, under "Playback". Holds NR at Performance and LSFG at 2x or less, and caps the GPU's clock at the lowest that still has every
+picture ready in time. The clock goes back when the video pauses or stops, while a game runs, and after a crash. It never goes above a range you set
+yourself, and leaves "lowest clocks" alone. Needs write access to the amdgpu clock files (the Legion app's udev rule gives it to the wheel group).
+
 **Auto HDR.** Off by default, under "HDR", when HDR is on in the display settings. The video is shown in HDR10: up to about 80 % white it keeps its
 brightness, above that it rises to the peak you set. Paper white 203 is the white of the page around it, whatever KDE's SDR brightness is.
 White subtitles and title cards rise too. The same maths as Everlit's Auto HDR.
@@ -87,7 +94,7 @@ LSFG adds 2 to 5 ms per video frame at 2560x1600, about 1 ms in a page. Frames l
 
 ## Tests
 
-`ctest --test-dir build` checks the sound delay, the reading of the video's rate, the timing of LSFG's frames and every control of the window. `build/fg_bench` scores LSFG on a file. `build/nrv-bench` measures picture and time on a file. `build/hold_try <pid> <ms> <seconds>` holds one program's sound.
+`ctest --test-dir build` checks the sound delay, the reading of the video's rate, the timing of LSFG's frames, Quiet's clock control and every control of the window. `build/fg_bench` scores LSFG on a file. `build/nrv-bench` measures picture and time on a file. `build/hold_try <pid> <ms> <seconds>` holds one program's sound.
 
 ## Built on
 
