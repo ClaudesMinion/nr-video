@@ -1,6 +1,6 @@
 #include <filesystem>
 // nr-video-engine: captures one full-screen window, enhances it, shows it on top. Driven by lines on standard input:
-//   set <name> <value>      upscaler fsr4|spatial|off, super 1..2 or auto, video <rows> (0: as shown), sharpness, nr 0|1, quality 1 (native) | 6 (performance),
+//   set <name> <value>      upscaler fsr4|spatial|off, super 1..2 or auto, video <rows> (0: as shown), sharpness, nr 0|1, quality 1 (native) | 6 (performance), network efficient|full,
 //                           strength, steady 0|1, quiet 0|1 (the GPU no faster than the video needs), compare 0..1, frames 1|2|3 (times the video's own; more than 1 needs --frames at the start),
 //                           hdr 0|1, peak <nits>, paper <nits>
 //   show <window uuid> <output name>     hide     quit     shot <file.ppm>
@@ -30,6 +30,7 @@
 #include <chrono>
 #include <cmath>
 #include <csignal>
+#include <cstdio>
 #include <cstdlib>
 #include <iostream>
 #include <poll.h>
@@ -40,7 +41,7 @@ using namespace nrv;
 using Clock = std::chrono::steady_clock;
 
 static volatile std::sig_atomic_t g_quit = 0;
-static void say(const std::string& s) { std::cout << s << '\n' << std::flush; }
+static void say(const std::string& s) { const std::string l = s + '\n'; std::fwrite(l.data(), 1, l.size(), stdout); std::fflush(stdout);   /* in one piece: the NR library writes there too, from its own thread */ }
 
 struct Engine {
     Gpu gpu;
@@ -51,6 +52,7 @@ struct Engine {
     std::unique_ptr<Finder> finder;
     std::unique_ptr<RepeatCheck> check;
     Rate rate;
+    Room room;                                // for one picture
     Ticks ticks;                              // the screen's refreshes
     double hz = 0;
     Clock::time_point last_new{};             // when the video's last new picture came
@@ -92,6 +94,7 @@ struct Engine {
     std::unique_ptr<GpuClock> clock;
     QuietPace quiet;
     bool want_quiet = false, game = false;
+    int networks = 0;                         // put to work so far
     uint64_t passes = 0;                      // of NR, when this video started
     bool want_hdr = false; float peak = 600, paper = 203;
 
@@ -152,7 +155,7 @@ struct Engine {
     void show(const std::string& uuid, const std::string& out) {
         if (stream.handle) hide();
         output = out;
-        pipe->restart(); finder->reset(); check->reset(); rate.reset(); ticks.forget(); hz = 0; still(true);
+        pipe->restart(); finder->reset(); check->reset(); rate.reset(); room.reset(); ticks.forget(); hz = 0; still(true);
         last_frame = last_new = {}; resting = true; repeats = 0; shown = seen = late = steady = made = 0; worst = 0;
         if (auto_super) set.super = super_wanted;
         set.nr_spread = 1; warm = 0; waiting = false; part_w = part_h = 0;
@@ -165,9 +168,8 @@ struct Engine {
     void pace() {
         if (!auto_super || clock->capped() || ++steady < 45) return;   // first the full clock, then less work
         steady = 0;
-        const float room = float(rate.interval()) * 0.85f;
         static const float steps[] = {1.0f, 1.25f, 1.5f};
-        if (cost <= room) return;
+        if (cost <= float(room.ms()) * 0.85f) return;
         if (set.nr && set.nr_spread == 1) { set.nr_spread = 2; dirty = true; }   // hardly visible, and saves the most
         else if (set.super > 1.01f) {
             for (int k = 2; k >= 0; --k) if (steps[k] < set.super - 0.01f) { set.super = steps[k]; dirty = true; break; }
@@ -175,7 +177,7 @@ struct Engine {
     }
     // The video has fewer pictures a second than was thought: more time for each, so automatic super resolution starts from the top again.
     void slower_than(double before) {
-        if (rate.interval() < before * 1.1 || !auto_super || (set.super == super_wanted && set.nr_spread == 1)) return;
+        if (room.ms() < before * 1.1 || !auto_super || (set.super == super_wanted && set.nr_spread == 1)) return;
         set.super = super_wanted; set.nr_spread = 1; steady = 0; dirty = true;
     }
     // again: look at the picture that was kept, once the size has settled
@@ -232,11 +234,12 @@ struct Engine {
         }
         waiting = false;
         if (!again) {
-            const double before = rate.interval();
+            const double before = room.ms();
             if (last_frame != Clock::time_point{} && t0 - last_frame > std::chrono::seconds(1)) pipe->restart();
             if (!clock->capped()) hush();     // it had been paused
             last_frame = last_new = t0; resting = false; ++seen;
             rate.picture(meant > 0 ? double(meant) * 1e-6 : since(t0));
+            room.picture(rate.interval(), cost);
             slower_than(before);
         }
         const float interval = float(rate.interval());
@@ -268,8 +271,9 @@ struct Engine {
         blank = false;
         if (!shot.empty()) { save(out); shot.clear(); }
         const float ms = std::chrono::duration<float, std::milli>(Clock::now() - t0).count();
+        if (pipe->networks() != networks) { networks = pipe->networks(); warm = std::min(warm, 2); steady = 0; restless(); }   // another network, another amount of work
         if (++warm > 3) { cost += (ms - cost) * 0.1f; worst = std::max(worst, ms); late += ms > interval; } else cost = ms;
-        if (want_quiet && !game && !again && warm > 15 && clock->usable() && quiet.picture(ms, interval)) { if (quiet.full()) clock->release(); else hush(); cost = ms; steady = 0; }
+        if (want_quiet && !game && !again && warm > 15 && clock->usable() && quiet.picture(ms, room.ms())) { if (quiet.full()) clock->release(); else hush(); cost = ms; steady = 0; }
         if (!on) { on = true; say("state on"); }
         std::string p = pipe->problem();
         if (times > 1 && !fg_problem.empty()) p += (p.empty() ? "" : ". ") + fg_problem;
@@ -284,7 +288,7 @@ struct Engine {
             o.precision(1); o << std::fixed;
             o << "stats fps=" << rate.fps() << " rate=" << (rate.told() ? "browser" : "measured") << " repeats=" << repeats << " total=" << cost << " worst=" << worst << " prepare=" << t.prepare << " upscale=" << t.upscale << " nr=" << t.nr
               << " source=" << sw << "x" << sh << " super=" << bw << "x" << bh << " video=" << ow << "x" << oh << "+" << int(r.x) << "+" << int(r.y) << " captured=" << w << "x" << h
-              << " spread=" << set.nr_spread << " passes=" << pipe->nr_passes() - passes << " clock=" << clock->capped() << " enlarged=" << enlarged << " seen=" << seen << " shown=" << shown << " made=" << made << " hdr=" << overlay->in_hdr() << " times=" << (presenter && fg_problem.empty() ? now_times() : 1) << " asked=" << (presenter && fg_problem.empty() ? times : 1) << " hz=" << hz << " between=" << (times > 1 && framegen ? framegen->ms() : 0.f) << " beat=" << (beats ? beat / beats : 0) << " uneven=" << (beats ? uneven / beats : 0) << " lead=" << ticks.lead() << " lag=" << pacer.lag() << " put=" << (presenter ? presenter->shown() : 0) << " late=" << late << " delay=" << delay << " sound=" << (sound ? sound->now() * 1000 : 0) << " held=" << (sound ? sound->streams() : 0);
+              << " spread=" << set.nr_spread << " network=" << pipe->network() << " making=" << pipe->making() << " passes=" << pipe->nr_passes() - passes << " clock=" << clock->capped() << " enlarged=" << enlarged << " seen=" << seen << " shown=" << shown << " made=" << made << " hdr=" << overlay->in_hdr() << " times=" << (presenter && fg_problem.empty() ? now_times() : 1) << " asked=" << (presenter && fg_problem.empty() ? times : 1) << " hz=" << hz << " between=" << (times > 1 && framegen ? framegen->ms() : 0.f) << " beat=" << (beats ? beat / beats : 0) << " uneven=" << (beats ? uneven / beats : 0) << " lead=" << ticks.lead() << " lag=" << pacer.lag() << " put=" << (presenter ? presenter->shown() : 0) << " late=" << late << " delay=" << delay << " sound=" << (sound ? sound->now() * 1000 : 0) << " held=" << (sound ? sound->streams() : 0);
             say(o.str());
             worst = 0; beat = uneven = 0; beats = repeats = 0;
         }
@@ -338,7 +342,7 @@ struct Engine {
         barrier(cmd);
         vkEndCommandBuffer(cmd);
         VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO}; si.commandBufferCount = 1; si.pCommandBuffers = &cmd;
-        vkQueueSubmit(gpu.queue, 1, &si, nullptr); vkQueueWaitIdle(gpu.queue);
+        gpu.submit(si, nullptr); gpu.idle();
         if (FILE* f = fopen(shot.c_str(), "wb")) {
             fprintf(f, "P6\n%u %u\n255\n", i.w, i.h);
             const auto* p = static_cast<const uint32_t*>(b.mapped);
@@ -361,7 +365,7 @@ struct Engine {
         else if (c == "place") { std::istringstream n(line.substr(6)); n >> px >> py >> pw >> ph; }
         else if (c == "cuts") { cuts.clear(); std::istringstream n(line.substr(4)); for (double v; n >> v;) cuts.push_back(v); }
         else if (c == "video") { const int nw = std::atoi(a.c_str()), nh = std::atoi(b.c_str()); if (nw != own_w || nh != own_h) { own_w = nw; own_h = nh; dirty = true; } }
-        else if (c == "rate") { const double before = rate.interval(), f = std::atof(a.c_str()); rate.tell(f >= 5 && f <= 250 ? f : 0); slower_than(before); }
+        else if (c == "rate") { const double f = std::atof(a.c_str()); rate.tell(f >= 5 && f <= 250 ? f : 0); }
         else if (c == "sound") {
             const int pid = std::atoi(a.c_str());
             if (pid && !sound) { sound = std::make_unique<AudioHold>(); sound->aim(held / 1000); }
@@ -385,6 +389,7 @@ struct Engine {
             else if (a == "sharpness") set.sharpness = num(0, 1);
             else if (a == "nr") set.nr = b == "1", steady = 0;
             else if (a == "quality") set.nr_quality = b == "1" ? AMDNR_PRESET_NATIVE : AMDNR_PRESET_FASTER, steady = 0;
+            else if (a == "network") set.nr_full = b == "full", steady = 0;
             else if (a == "strength") set.nr_strength = num(0, 1);
             else if (a == "quiet") { want_quiet = b == "1"; restless(); }
             else if (a == "steady") set.nr_steady = b == "1";
@@ -453,9 +458,10 @@ int main(int argc, char** argv) {
         try { e.begin(); e.loop(); }
         catch (const std::exception& x) { say(std::string("error ") + x.what()); result = 1; }
         e.clock.reset();
+        if (e.pipe && e.pipe->making()) { e.sound.reset(); std::_Exit(result); }   // a network being compiled can take many seconds: the system cleans up
         // in this order: each needs the ones after it
         e.presenter.reset();
-        if (e.gpu.device) vkQueueWaitIdle(e.gpu.queue);
+        if (e.gpu.device) e.gpu.idle();
         e.framegen.reset();
         e.sound.reset(); e.capture.reset(); e.stream.close(); e.overlay.reset(); e.finder.reset(); e.check.reset(); e.pipe.reset();
         e.gpu.destroy();

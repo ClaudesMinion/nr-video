@@ -83,7 +83,7 @@ void Capture::start(uint32_t node) {
 void Capture::stop() {
     if (!stream_) return;
     release();
-    vkQueueWaitIdle(gpu_.queue);
+    gpu_.idle();
     pw_stream_destroy(stream_);   // calls s_remove for each buffer
     stream_ = nullptr;
     for (auto& [b, i] : images_) gpu_.free(i);
@@ -113,7 +113,7 @@ void Capture::s_remove(void* d, pw_buffer* b) {
     auto* self = static_cast<Capture*>(d);
     if (self->held_ == b) self->held_ = nullptr;
     if (auto i = self->images_.find(b); i != self->images_.end()) {
-        vkQueueWaitIdle(self->gpu_.queue);
+        self->gpu_.idle();
         self->gpu_.free(i->second);
         self->images_.erase(i);
     }

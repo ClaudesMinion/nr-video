@@ -22,6 +22,7 @@ public:
     bool helperSeen() const { return helper_; }
     bool hdrOffered() const { return hdr_; }               // true until the engine says otherwise
     bool quietOffered() const { return quiet_; }           // the same
+    bool fullOffered() const;                              // the Full network is installed
     void line(const QString& l);                            // one answer of the engine
     QString status() const { return status_; }
     QString detail() const { return detail_; }

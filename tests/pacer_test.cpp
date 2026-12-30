@@ -106,6 +106,16 @@ int main() {
         r.picture(t2 += 3000); r.picture(t2 += 1000 / 30.0);
         if (std::abs(r.fps() - 30) > 0.01) { ++bad; std::printf("WRONG: a pause changed the rate\n"); }
     }
+    {   // Work that takes 50 ms leaves every other picture of a 30 fps video out: there are still only 33 ms. A video that really is slower counts
+        nrv::Rate r; nrv::Room m; double t3 = 1000;
+        const auto run = [&](int n, double gap, double cost) { for (int k = 0; k < n; ++k) { r.picture(t3 += gap); m.picture(r.interval(), cost); } };
+        const auto is = [&](double want, const char* when) { if (std::abs(m.ms() - want) > 0.1) { ++bad; std::printf("WRONG: %.1f ms for a picture %s, not %.1f\n", m.ms(), when, want); } };
+        run(100, 1000 / 30.0, 20); is(1000 / 30.0, "at 30 fps");
+        run(300, 2000 / 30.0, 50); is(1000 / 30.0, "while too slow");
+        run(100, 1000 / 30.0, 25); is(1000 / 30.0, "after that");
+        run(100, 1000 / 24.0, 25); is(1000 / 24.0, "at 24 fps");
+        run(40, 1000 / 60.0, 25); is(1000 / 60.0, "at 60 fps");
+    }
     // Aimed at the screen's refreshes: each frame at one of its own
     const double tick = 1000 / 165.0; nrv::Ticks ticks; ticks.seen(500, tick, 498);
     for (int k = 0; k < 100; ++k) { const double at = ticks.aim(1000 + k * 16.67) + ticks.lead(), n = (at - 500) / tick; if (std::abs(n - std::round(n)) > 1e-6 || std::abs(at - 1000 - k * 16.67) > tick / 2 + 1e-6) { ++bad; std::printf("WRONG: aimed beside a refresh\n"); break; } }

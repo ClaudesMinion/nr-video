@@ -16,6 +16,10 @@ in a window, in the middle of a web page, or full screen. Games are never touche
 
 A video that is already as large as its place on the screen goes through the same steps, with FSR's sharpening added: without it, this would soften the picture.
 
+**Network.** Efficient, or Full: NVIDIA's larger network, a stronger change for nearly twice the GPU time (Performance at 2560x1440, on battery at 600 MHz:
+25 ms and 49 ms per picture). It switches while the video plays: the next network is made ready beside the one that runs, one to three seconds on battery, about ten the
+very first time. Full has to be installed by Everlit's setup; if it cannot start, Efficient runs and the window says so. Quiet does not hold it back.
+
 **NR quality.** Performance (a smaller network picture) or Native (every pixel, about five times the work). NR works once on each picture of the video,
 never on the frames LSFG makes.
 
@@ -94,7 +98,7 @@ LSFG adds 2 to 5 ms per video frame at 2560x1600, about 1 ms in a page. Frames l
 
 ## Tests
 
-`ctest --test-dir build` checks the sound delay, the reading of the video's rate, the timing of LSFG's frames, Quiet's clock control and every control of the window. `build/fg_bench` scores LSFG on a file. `build/nrv-bench` measures picture and time on a file. `build/hold_try <pid> <ms> <seconds>` holds one program's sound.
+`ctest --test-dir build` checks the sound delay, the reading of the video's rate, the time there is for a picture, the timing of LSFG's frames, Quiet's clock control and every control of the window. `build/fg_bench` scores LSFG on a file. `build/nrv-bench` measures picture and time on a file. `build/hold_try <pid> <ms> <seconds>` holds one program's sound.
 
 ## Built on
 

@@ -31,7 +31,7 @@ public:
     bool fresh(const Image& in, Rect part) {
         const uint32_t w = uint32_t(part.w) / 4, h = uint32_t(part.h) / 4;
         if (seen_[0].w != w || seen_[0].h != h) {
-            vkQueueWaitIdle(gpu_.queue);
+            gpu_.idle();
             for (auto& i : seen_) { gpu_.free(i); i = gpu_.image(w, h, VK_FORMAT_R16_SFLOAT, VK_IMAGE_USAGE_STORAGE_BIT); }
             known_ = false;
         }
@@ -43,7 +43,7 @@ public:
         k_.run(gpu_, cmd_, {Kernel::tex(in), Kernel::img(seen_[last_]), Kernel::img(seen_[last_ ^ 1]), Kernel::buf(count_)}, pc, (w + 7) / 8, (h + 7) / 8);
         NRV_CHECK(vkEndCommandBuffer(cmd_));
         VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO}; si.commandBufferCount = 1; si.pCommandBuffers = &cmd_;
-        NRV_CHECK(vkQueueSubmit(gpu_.queue, 1, &si, fence_));
+        NRV_CHECK(gpu_.submit(si, fence_));
         NRV_CHECK(vkWaitForFences(gpu_.device, 1, &fence_, VK_TRUE, 5'000'000'000ull));
         NRV_CHECK(vkResetFences(gpu_.device, 1, &fence_));
         changed_ = known_ ? float(*static_cast<const uint32_t*>(count_.mapped)) / float(w * h) : 1.0f;

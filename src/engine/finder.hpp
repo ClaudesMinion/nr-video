@@ -29,7 +29,7 @@ public:
     void look(const Image& in) {
         const uint32_t w = in.w / 4, h = in.h / 4;
         if (!last_.handle || last_.w != w || last_.h != h) {
-            vkQueueWaitIdle(gpu_.queue);
+            gpu_.idle();
             gpu_.free(last_); gpu_.free(cells_);
             last_ = gpu_.image(w, h, VK_FORMAT_R16_SFLOAT, VK_IMAGE_USAGE_STORAGE_BIT);
             cells_ = gpu_.buffer(VkDeviceSize(w) * h * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
@@ -42,7 +42,7 @@ public:
         k_.run(gpu_, cmd_, {Kernel::tex(in), Kernel::img(last_), Kernel::buf(cells_)}, nullptr, (w + 7) / 8, (h + 7) / 8);
         NRV_CHECK(vkEndCommandBuffer(cmd_));
         VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO}; si.commandBufferCount = 1; si.pCommandBuffers = &cmd_;
-        NRV_CHECK(vkQueueSubmit(gpu_.queue, 1, &si, fence_));
+        NRV_CHECK(gpu_.submit(si, fence_));
         NRV_CHECK(vkWaitForFences(gpu_.device, 1, &fence_, VK_TRUE, 5'000'000'000ull));
         NRV_CHECK(vkResetFences(gpu_.device, 1, &fence_));
         if (frames_++ == 0) return;   // nothing to compare the first with

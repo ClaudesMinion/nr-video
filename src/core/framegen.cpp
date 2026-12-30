@@ -187,9 +187,9 @@ std::vector<FrameGen::Picture*> FrameGen::make(Image& in, int times) {
         change(cmd_, images_[k], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
         NRV_CHECK(vkEndCommandBuffer(cmd_));
         VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &cmd_, 1, &done_[k]};
-        NRV_CHECK(vkQueueSubmit(gpu_.queue, 1, &si, fence_));
+        NRV_CHECK(gpu_.submit(si, fence_));
         VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, nullptr, 1, &done_[k], 1, &chain_, &k, nullptr};
-        r = vkQueuePresentKHR(gpu_.queue, &pi);
+        { const std::lock_guard g(*gpu_.turn); r = vkQueuePresentKHR(gpu_.queue, &pi); }
         NRV_CHECK(vkWaitForFences(gpu_.device, 1, &fence_, VK_TRUE, 1'000'000'000)); NRV_CHECK(vkResetFences(gpu_.device, 1, &fence_));
         if (r != VK_SUBOPTIMAL_KHR) check(r, "lsfg-vk: vkQueuePresentKHR");
         if (failed_) throw std::runtime_error("the GPU did not answer in time");

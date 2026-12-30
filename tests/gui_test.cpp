@@ -4,13 +4,14 @@
 #undef main
 #include <cstdio>
 #include <QTemporaryDir>
+#include <QDir>
 
 static int bad = 0, done = 0;
 static void expect(bool ok, const QString& what) { ++done; if (!ok) { ++bad; std::printf("WRONG: %s\n", qUtf8Printable(what)); } }
 
 int main(int argc, char** argv) {
     QTemporaryDir own;   // settings, socket and message bus of its own: the real app is not touched
-    for (const char* v : {"XDG_CONFIG_HOME", "XDG_RUNTIME_DIR"}) qputenv(v, own.path().toUtf8());
+    for (const char* v : {"XDG_CONFIG_HOME", "XDG_RUNTIME_DIR", "HOME"}) qputenv(v, own.path().toUtf8());
     qputenv("QT_QPA_PLATFORM", "offscreen"); qputenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent");
     QApplication app(argc, argv);
     app.setStyle("Fusion"); app.setStyleSheet(kStyle);
@@ -50,13 +51,25 @@ int main(int argc, char** argv) {
     row("Quiet")->findChild<QAbstractButton*>()->click();
     pills("LSFG", "frames", {"1", "2", "3"});
     pills("Quality", "quality", {"6", "1"});
+    {   // Full only where its files are; Quiet does not hold it back
+        const auto b = row("Network")->findChildren<QPushButton*>("pill");
+        expect(c.value("network") == "efficient" && b[0]->isChecked() && !b[1]->isEnabled(), "Efficient by default, Full greyed without its files");
+        c.setValue("network", "full"); expect(c.used("network") == "efficient", "Full without its files: Efficient is used"); c.setValue("network", "efficient");
+        const QString d = own.path() + "/.local/share/everlit/", n = "CC_SILVER_AARDWOLD_OPTIMIZED";
+        for (const QString& p : {d + "root/dlssnr-amd/" + n, d + "root/dlssnr-amd/" + n + "-ultra", d + "weights/310.9.16/" + n + ".bin", d + "weights/310.9.16/" + n + "_INT4.bin"}) QDir().mkpath(p);
+        c.line("quiet 1");   // the window looks again
+        pills("Network", "network", {"efficient", "full"});
+        expect(c.used("network") == "full", "Full is used");
+        row("Quiet")->findChild<QAbstractButton*>()->click(); expect(c.used("network") == "full" && b[1]->isEnabled(), "Full with Quiet"); row("Quiet")->findChild<QAbstractButton*>()->click();
+        b[0]->click();
+    }
     flip("Neural rendering", "nr"); flip("Steady lighting", "steady"); flip("Sound in step", "sound");
     slide("Sharpening", "sharpness"); slide("Strength", "strength"); slide("Compare", "compare");
     if (auto* r = row("Neural rendering")) {   // without NR its settings are out of reach
         auto* b = r->findChild<QAbstractButton*>();
         if (!b->isChecked()) b->click();
         expect(row("Quality")->isEnabled(), "quality usable with NR");
-        b->click(); expect(!row("Quality")->isEnabled() && !row("Strength")->isEnabled(), "quality greyed out without NR");
+        b->click(); expect(!row("Quality")->isEnabled() && !row("Network")->isEnabled() && !row("Strength")->isEnabled(), "quality greyed out without NR");
     }
     for (int old : {5, 4, 3, 2, 6}) { c.setValue("quality", old); expect(c.value("quality").toInt() == 6, "an old mode becomes Performance"); }
     {   // Quiet holds two of them down, and gives the own choice back

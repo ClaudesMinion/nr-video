@@ -109,6 +109,7 @@ public:
         section("NEURAL RENDERING");
         auto* nr = toggle("nr");
         row("Neural rendering", nr, "One pass of neural rendering on the video.");
+        needNr_ << (network_ = row("Network", pills("network", {{"Efficient", "efficient"}, {"Full", "full"}})));
         needNr_ << row("Quality", quality_ = pills("quality", {{"Performance", 6}, {"Native", 1}}),
             "Performance: a smaller network picture, much less work.\nNative: every pixel, about five times the work.");
         needNr_ << row("Strength", slider("strength"));
@@ -237,6 +238,13 @@ private:
                 b->setEnabled(!(c_.quiet() && v == out) && (w != quality_ || c_.value("nr").toBool()));
                 if (v == c_.used(key).toInt()) b->setChecked(true);
             }
+        const bool full = c_.fullOffered();
+        network_->setToolTip(full ? "Full: NVIDIA's larger network. A stronger change for about 1.7 times the GPU time.\nSwitches while the video plays; the first time it may take a while to get ready." : "Set Everlit up again to add the Full network");
+        for (auto* b : network_->findChildren<QPushButton*>("pill")) {
+            const QString v = b->property("value").toString();
+            b->setEnabled(c_.value("nr").toBool() && (full || v != "full"));
+            if (v == c_.used("network").toString()) b->setChecked(true);
+        }
         quiet_->setEnabled(c_.quietOffered());
         quiet_->setToolTip(c_.quietOffered() ? "Runs the GPU no faster than the video needs: less heat, slower fans.\nNR stays at Performance and LSFG at 2× or less.\nIts own clock comes back when the video stops, or while a game runs." : "Needs permission to set the GPU's clock (the Legion app's installer gives it)");
         const bool can = c_.hdrOffered();
@@ -259,7 +267,7 @@ private:
     QLabel *status_, *detail_, *helper_;
     Switch* power_;
     QList<QWidget*> needNr_, needHdr_;
-    QWidget *hdr_, *quiet_, *quality_, *frames_;
+    QWidget *hdr_, *quiet_, *quality_, *network_, *frames_;
     QMenu menu_;
     QAction* toggle_;
     QSystemTrayIcon tray_;

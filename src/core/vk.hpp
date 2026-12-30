@@ -2,6 +2,8 @@
 #pragma once
 #include <vulkan/vulkan.h>
 #include <cstdint>
+#include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -31,7 +33,8 @@ struct Gpu {
     VkInstance instance{};
     VkPhysicalDevice physical{};
     VkDevice device{};
-    VkQueue queue{};
+    VkQueue queue{};             // a network may be made ready on another thread meanwhile: use it through submit and idle, or with turn held
+    std::shared_ptr<std::mutex> turn = std::make_shared<std::mutex>();
     uint32_t family{};
     VkQueue show_queue{};        // compute only: pictures reach the screen on time while the other queue is busy with the next one
     uint32_t show_family{};
@@ -45,6 +48,8 @@ struct Gpu {
     // wayland: also enable the surface and swapchain extensions. layer: put our layer below lsfg-vk, for frame generation
     void create(bool wayland, bool layer = false);
     void destroy();
+    VkResult submit(const VkSubmitInfo& si, VkFence fence) const { const std::lock_guard g(*turn); return vkQueueSubmit(queue, 1, &si, fence); }
+    void idle() const { const std::lock_guard g(*turn); vkQueueWaitIdle(queue); }
     uint32_t memory_type(uint32_t bits, VkMemoryPropertyFlags want) const;
     Image image(uint32_t w, uint32_t h, VkFormat f, VkImageUsageFlags usage, bool shared = false);   // shared: used by both queues
     VkImageView make_view(VkImage image, VkFormat f);

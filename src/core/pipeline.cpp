@@ -1,5 +1,6 @@
 #include "pipeline.hpp"
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include "prep_spv.h"
@@ -38,7 +39,9 @@ Pipeline::Pipeline(Gpu& gpu, std::string weights, std::string shaders, std::stri
 }
 
 Pipeline::~Pipeline() {
-    vkQueueWaitIdle(gpu_.queue);
+    if (making_.valid()) if (const Net n = making_.get(); n.ctx) amdnr_destroy(n.ctx);
+    gpu_.idle();
+    drop();
     clear();
     for (auto* k : {&prep_, &half_, &motion_, &dense_, &spatial_, &down_, &compose_}) k->destroy(gpu_);
     gpu_.free(stats_);
@@ -48,8 +51,6 @@ Pipeline::~Pipeline() {
 }
 
 void Pipeline::clear() {
-    if (nr_) amdnr_destroy(nr_);
-    nr_ = nullptr;
     fsr4_.destroy();
     for (auto* i : {&colour_, &dense_mv_, &reactive_, &depth_, &exposure_, &big_, &half_way_, &fit_, &shown_}) gpu_.free(*i);
     for (auto& p : luma_) for (auto& i : p) gpu_.free(i);
@@ -58,7 +59,7 @@ void Pipeline::clear() {
 
 void Pipeline::set(const Settings& s) {
     if (s.upscaler != set_.upscaler) fsr_failed_ = false, fresh_ = true;
-    if (s.nr != set_.nr || s.nr_quality != set_.nr_quality) nr_failed_ = false;
+    if (s.nr != set_.nr || s.nr_quality != set_.nr_quality || s.nr_full != set_.nr_full) nr_failed_ = no_full_ = false;
     set_ = s;
 }
 
@@ -73,16 +74,17 @@ void Pipeline::submit(VkCommandBuffer cmd) {
     NRV_CHECK(vkEndCommandBuffer(cmd));
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     si.commandBufferCount = 1; si.pCommandBuffers = &cmd;
-    NRV_CHECK(vkQueueSubmit(gpu_.queue, 1, &si, fence_));
+    NRV_CHECK(gpu_.submit(si, fence_));
     NRV_CHECK(vkWaitForFences(gpu_.device, 1, &fence_, VK_TRUE, 5'000'000'000ull));
     NRV_CHECK(vkResetFences(gpu_.device, 1, &fence_));
 }
 
 void Pipeline::build(uint32_t sw, uint32_t sh, uint32_t ow, uint32_t oh, uint32_t bw, uint32_t bh) {
-    vkQueueWaitIdle(gpu_.queue);
+    gpu_.idle();
+    if (ow != ow_ || oh != oh_) { drop(); nr_failed_ = no_full_ = false; }   // NR knows only the size shown
     clear();
     sw_ = sw; sh_ = sh; ow_ = ow; oh_ = oh; bw_ = bw; bh_ = bh;
-    fresh_ = true; fsr_failed_ = nr_failed_ = false;
+    fresh_ = true; fsr_failed_ = false;
     const VkImageUsageFlags rw = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
     const VkImageUsageFlags copy = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     colour_ = gpu_.image(sw, sh, VK_FORMAT_R16G16B16A16_SFLOAT, rw | copy);
@@ -122,6 +124,39 @@ void Pipeline::build(uint32_t sw, uint32_t sh, uint32_t ow, uint32_t oh, uint32_
     submit(cmd);
 }
 
+// Puts the network the settings ask for to work, or starts making it. The GPU is done with everything here: run() waits for it.
+void Pipeline::renew() {
+    if (!set_.nr || nr_failed_) drop();
+    const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(set_.nr && !nr_.ctx ? patience_ms : 0);
+    for (;;) {
+        const Net want{nullptr, ow_, oh_, set_.nr_quality, set_.nr_full && !no_full_};
+        if (making_.valid()) {
+            if (making_.wait_until(until) != std::future_status::ready) return;
+            const Net n = making_.get();
+            if (!set_.nr || !n.same(want)) { if (n.ctx) amdnr_destroy(n.ctx); }   // something else is wanted by now
+            else if (n.ctx) { drop(); nr_ = n; ++networks_; }
+            else {
+                std::fprintf(stderr, "NR: %s\n", n.why.c_str());
+                if (n.full) no_full_ = true; else { nr_failed_ = true; drop(); }
+            }
+            continue;
+        }
+        if (!set_.nr || nr_failed_ || (nr_.ctx && nr_.same(want))) return;
+        making_ = std::async(std::launch::async, [n = want, g = gpu_, weights = weights_, shaders = shaders_, format = shown_.format]() mutable {
+            AmdnrDevice d{};
+            d.instance = g.instance; d.physical_device = g.physical; d.device = g.device; d.queue = g.queue; d.queue_family = g.family;
+            d.queue_lock = [](void* m) { static_cast<std::mutex*>(m)->lock(); }; d.queue_unlock = [](void* m) { static_cast<std::mutex*>(m)->unlock(); };
+            d.queue_user = g.turn.get();
+            AmdnrConfig c{};
+            c.weights_dir = weights.c_str(); c.shaders_dir = shaders.c_str();
+            c.model_id = n.full ? AMDNR_MODEL_FULL : AMDNR_MODEL_OPT_ULTRA;
+            c.temporal_cadence = 1; c.passes = 1; c.preset = n.quality; c.frame_format = format;
+            if (const auto r = amdnr_create(&d, &c, n.w, n.h, &n.ctx); r != AMDNR_OK) { n.ctx = nullptr; n.why = std::to_string(int(r)) + " " + amdnr_last_error(nullptr); }
+            return n;
+        });
+    }
+}
+
 Image& Pipeline::run(Image& in, Rect part, uint32_t ow, uint32_t oh, float frame_ms) {
     uint32_t sw = ow, sh = oh;
     if (set_.upscaler != Upscaler::Off && set_.source_height && set_.source_height < oh) {
@@ -143,19 +178,8 @@ Image& Pipeline::run(Image& in, Rect part, uint32_t ow, uint32_t oh, float frame
         catch (const std::exception& e) { fsr_failed_ = true; std::fprintf(stderr, "%s\n", e.what()); }
     } else if (!want_fsr && fsr4_.ready()) fsr4_.destroy();
     if (want_fsr && fsr_failed_) problem_ = "FSR 4 did not start; using the plain upscaler";
-    if (nr_ && (!set_.nr || nr_built_ != set_.nr_quality)) { amdnr_destroy(nr_); nr_ = nullptr; }
-    if (set_.nr && !nr_ && !nr_failed_) {
-        AmdnrDevice d{};
-        d.instance = gpu_.instance; d.physical_device = gpu_.physical; d.device = gpu_.device; d.queue = gpu_.queue; d.queue_family = gpu_.family;
-        AmdnrConfig c{};
-        c.weights_dir = weights_.c_str(); c.shaders_dir = shaders_.c_str();
-        c.temporal_cadence = 1; c.passes = 1; c.preset = set_.nr_quality; c.frame_format = shown_.format;
-        if (const auto r = amdnr_create(&d, &c, ow, oh, &nr_); r != AMDNR_OK) {
-            nr_ = nullptr; nr_failed_ = true;
-            std::fprintf(stderr, "NR: %d %s\n", int(r), amdnr_last_error(nullptr));
-        }
-        nr_built_ = set_.nr_quality;
-    }
+    renew();
+    if (set_.nr && no_full_) problem_ += (problem_.empty() ? "" : ". ") + std::string("The Full network did not start; Efficient runs");
     if (set_.nr && nr_failed_) problem_ += (problem_.empty() ? "" : ". ") + std::string("NR did not start");
 
     // First: the source picture and where everything in it came from.
@@ -212,17 +236,18 @@ Image& Pipeline::run(Image& in, Rect part, uint32_t ow, uint32_t oh, float frame
         result = &big_;
     }
     vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, queries_, 3);
+    bool stopped = false;
     struct { float ox, oy, ew, eh, split; } cp{part.x, part.y, part.w, part.h, 0};
     to_layout(cmd, shown_, VK_IMAGE_LAYOUT_GENERAL);
     compose_.run(gpu_, cmd, {Kernel::tex(*result), Kernel::tex(in), Kernel::img(shown_)}, &cp, groups(ow, 8), groups(oh, 8));
-    if (nr_) {
+    if (nr_.ctx) {
         AmdnrControls k{};
         k.strength = set_.nr_strength; k.paper_white_nits = 203; k.steady = set_.nr_steady ? 1.0f : 0.0f; k.spread = set_.nr_spread;
-        amdnr_set_controls(nr_, &k);
+        amdnr_set_controls(nr_.ctx, &k);
         AmdnrFrame f{shown_.handle, shown_.format, ow, oh, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, AMDNR_COLOUR_SDR};
-        if (const auto r = amdnr_record_dispatch(nr_, cmd, &f); r != AMDNR_OK) {
-            problem_ = std::string("NR stopped: ") + amdnr_last_error(nr_);
-            nr_failed_ = true;
+        if (const auto r = amdnr_record_dispatch(nr_.ctx, cmd, &f); r != AMDNR_OK) {
+            problem_ = std::string("NR stopped: ") + amdnr_last_error(nr_.ctx);
+            (nr_.full ? no_full_ : nr_failed_) = stopped = true;
         } else ++nr_passes_;
         barrier(cmd);
     }
@@ -235,7 +260,7 @@ Image& Pipeline::run(Image& in, Rect part, uint32_t ow, uint32_t oh, float frame
     vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, queries_, 4);
     barrier(cmd);
     submit(cmd);
-    if (nr_failed_ && nr_) { amdnr_destroy(nr_); nr_ = nullptr; }
+    if (stopped) drop();
     fresh_ = false;
 
     uint64_t t[5]{};

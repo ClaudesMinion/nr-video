@@ -1,4 +1,5 @@
 #include "controller.hpp"
+#include "data.hpp"
 #include <QCoreApplication>
 #include <QDBusConnection>
 #include <QDBusInterface>
@@ -15,10 +16,10 @@
 #include <cstdio>
 
 static const QHash<QString, QVariant> kDefaults = {
-    {"upscaler", "fsr4"}, {"super", "auto"}, {"video", 1080}, {"sharpness", 0.0}, {"nr", true}, {"quality", 6}, {"strength", 1.0}, {"steady", true}, {"compare", 0.0}, {"sound", true}, {"frames", 1}, {"quiet", true}, {"hdr", false}, {"peak", 600}, {"paper", 203},
+    {"upscaler", "fsr4"}, {"super", "auto"}, {"video", 1080}, {"sharpness", 0.0}, {"nr", true}, {"quality", 6}, {"network", "efficient"}, {"strength", 1.0}, {"steady", true}, {"compare", 0.0}, {"sound", true}, {"frames", 1}, {"quiet", true}, {"hdr", false}, {"peak", 600}, {"paper", 203},
     {"browsers", QStringList{"google-chrome", "chromium", "chromium-browser", "brave-browser", "microsoft-edge", "vivaldi-stable", "firefox", "librewolf", "zen"}},
     {"players", QStringList{"mpv", "vlc", "org.kde.haruna", "haruna", "org.kde.dragonplayer", "dragonplayer", "io.github.celluloid_player.celluloid", "smplayer", "mpc-qt", "org.gnome.totem", "org.gnome.showtime", "com.github.rafostar.clapper"}}};
-static const QStringList kEngineKeys = {"upscaler", "super", "video", "sharpness", "nr", "quality", "strength", "steady", "compare", "frames", "quiet", "hdr", "peak", "paper"};
+static const QStringList kEngineKeys = {"upscaler", "super", "video", "sharpness", "nr", "quality", "network", "strength", "steady", "compare", "frames", "quiet", "hdr", "peak", "paper"};
 
 static QString runtimeDir() { return QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation); }
 
@@ -62,10 +63,13 @@ QVariant Controller::value(const QString& k) const {
 
 QVariant Controller::used(const QString& k) const {
     const QVariant v = value(k);
+    if (k == "network" && !fullOffered()) return "efficient";
     if (quiet() && k == "quality") return 6;
     if (quiet() && k == "frames") return std::min(2, v.toInt());
     return v;
 }
+
+bool Controller::fullOffered() const { return nrv::full_here(); }
 
 void Controller::setValue(const QString& k, const QVariant& v) {
     if (value(k) == v) return;
@@ -152,6 +156,7 @@ void Controller::line(const QString& l) {
         const int times = std::max(1, v["times"].toInt());
         const QString fps = QString::number(qRound(v["fps"].toDouble())) + (times > 1 ? " → " + QString::number(qRound(v["fps"].toDouble() * times)) : QString());
         const QString less = v["asked"].toInt() > times && problem_.isEmpty() ? QString("  ·  %1× is more than %2 Hz shows").arg(v["asked"], QString::number(qRound(v["hz"].toDouble()))) : QString();
+        if (v["making"] == "1" && v["network"] != used("network").toString() && value("nr").toBool()) path = "Getting the " + QString(used("network") == "full" ? "Full" : "Efficient") + " network ready";
         if (!problem_.isEmpty()) path = problem_;
         say("Enhancing " + name_, path + "\n" + fps + " fps" + less + "  ·  " + v["total"] + " ms" + (v["clock"].toInt() ? "  ·  GPU " + v["clock"] + " MHz" : QString()) + (v["held"].toInt() ? "  ·  sound +" + QString::number(qRound(v["sound"].toDouble())) + " ms" : QString()));
         choose();

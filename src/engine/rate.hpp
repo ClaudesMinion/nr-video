@@ -90,6 +90,21 @@ private:
     bool settled_ = false;
 };
 
+// The time there is for one picture. Work that takes too long makes pictures go missing, and the video then looks slower than it is, as if
+// there were time enough. So a slower rate counts only after a while of keeping up with the one known before.
+class Room {
+public:
+    void reset() { *this = {}; }
+    double ms() const { return ms_; }
+    void picture(double interval, double cost) {
+        kept_up_ = cost < ms_ * 0.95 ? kept_up_ + 1 : 0;
+        if (++seen_ <= 24 || interval < ms_ || kept_up_ > 40) ms_ = interval;
+    }
+private:
+    double ms_ = 1000.0 / 30;
+    int seen_ = 0, kept_up_ = 0;
+};
+
 // How many times the video's rate the screen can show, of those asked for.
 inline int fitting(int times, double fps, double hz) {
     while (hz > 0 && times > 1 && fps * times > hz * 1.01) --times;
